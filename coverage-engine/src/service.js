@@ -115,8 +115,12 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
       await delay(config.pollMs);
     }
     if(!execution) return;
+    let metrics=zone.metrics||null;
+    const alreadyProcessed=zone.execution_id===execution.execution_id&&Boolean(zone.metrics);
+    if(alreadyProcessed) await pool.query(`UPDATE ${S}.zones SET status=$2,updated_at=now() WHERE zone_id=$1`,
+      [zone.zone_id,execution.status==='complete'?'complete':execution.status]);
+    if(!alreadyProcessed) {
     const client=await pool.connect();
-    let metrics;
     try {
       await client.query('BEGIN');
       const rows=(await client.query(`SELECT listing_id,place_id,website,latitude,longitude FROM maps_worker.businesses WHERE execution_id=$1`,[execution.execution_id])).rows;
@@ -158,6 +162,7 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
         VALUES($1,$2,$3,$4)`,[session.coverage_id,zone.zone_id,execution.status,JSON.stringify({error:execution.error,restriction:execution.provider_restriction})]);
       await client.query('COMMIT');
     } catch(e) { await client.query('ROLLBACK');throw e; } finally {client.release();}
+    }
     if(execution.status==='blocked') {
       await pool.query(`UPDATE ${S}.sessions SET status='blocked',error=$1,updated_at=now()
         WHERE status='running'`,
@@ -165,7 +170,7 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
           sourceCoverageId:session.coverage_id})]);
       return;
     }
-    if(execution.status!=='complete') {
+    if(!['complete','partial'].includes(execution.status)) {
       await pool.query(`UPDATE ${S}.sessions SET status='failed',error=$2,updated_at=now() WHERE coverage_id=$1`,
         [session.coverage_id,JSON.stringify({message:`M04 execution ${execution.status}`,executionId:execution.execution_id})]);
       return;
@@ -173,7 +178,7 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
     if(zone.kind==='neighborhood') {
       const recent=await pool.query(`SELECT (metrics->>'newPerMinute')::float AS yield
         FROM ${S}.zones WHERE coverage_id=$1 AND keyword=$2 AND kind='neighborhood'
-          AND status='complete' ORDER BY updated_at DESC LIMIT $3`,
+          AND status IN ('complete','partial') ORDER BY updated_at DESC LIMIT $3`,
         [session.coverage_id,zone.keyword,Math.max(3,config.lowYieldObservations)]);
       const enough=recent.rows.length>=Math.max(3,config.lowYieldObservations);
       const allLow=enough&&recent.rows.every(r=>r.yield<config.minYieldPerMinute);
@@ -198,6 +203,8 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
         lowYieldStreak:metrics.newPerMinute<config.minYieldPerMinute?zone.low_yield_streak+1:0,
         priority:priority({...metrics,depth:zone.depth+1})});
     }
+    if(execution.status==='partial') await pool.query(`UPDATE ${S}.zones
+      SET metrics=jsonb_set(metrics,'{continuationApplied}','true'),updated_at=now() WHERE zone_id=$1`,[zone.zone_id]);
   }
   function schedule(id) {
     if(active.has(id)||stopping) return;
@@ -250,7 +257,11 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
   }
   async function resume(id) {
     const r=await pool.query(`UPDATE ${S}.sessions SET status='running',error=NULL,updated_at=now() WHERE coverage_id=$1 AND status IN ('paused','failed') RETURNING *`,[id]);
-    if(r.rows[0]) schedule(id);
+    if(r.rows[0]) {
+      await pool.query(`UPDATE ${S}.zones SET status='queued',updated_at=now() WHERE coverage_id=$1
+        AND (status='running' OR (status='partial' AND COALESCE(metrics->>'continuationApplied','false')<>'true'))`,[id]);
+      schedule(id);
+    }
     return r.rows[0]||null;
   }
   async function shutdown() {stopping=true;}
