@@ -9,10 +9,14 @@
     "start:planner": "node search-planner/src/server.js",
     "start:maps-worker": "node maps-worker/src/server.js",
     "start:coverage-engine": "node coverage-engine/src/server.js",
+    "start:deduplication": "node deduplication/src/server.js",
     "test:coverage-engine": "node --test coverage-engine/test/*.test.js",
+    "test:deduplication": "node --test deduplication/test/*.test.js",
+    "test:deduplication:postgres": "node --test deduplication/test/postgres.test.js",
     "migrate": "node scripts/migrate.js",
     "migrate:planner": "node search-planner/scripts/migrate.js",
     "migrate:maps-worker": "node maps-worker/scripts/migrate.js",
+    "migrate:deduplication": "node deduplication/scripts/migrate.js",
     "test": "node --test",
     "test:planner": "node --test search-planner/test/*.test.js",
     "test:planner:postgres": "node search-planner/scripts/postgres-check.js",
@@ -31,8 +35,10 @@
   "dependencies": {
     "fastify": "^5.2.1",
     "i18n-iso-countries": "^7.14.0",
+    "libphonenumber-js": "^1.13.19",
     "pg": "^8.13.1",
     "pino": "^9.14.0",
-    "playwright": "^1.66.1"
+    "playwright": "^1.66.1",
+    "tldts": "^7.6.10"
   }
 }
