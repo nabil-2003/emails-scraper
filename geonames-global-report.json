@@ -1,0 +1,56 @@
+[
+  {
+    "country": "NL",
+    "expected": 7743,
+    "valid": 7742,
+    "foreign": 0,
+    "duplicates": 0,
+    "count_difference": 1,
+    "coverage_percent": 99.9871,
+    "api_requests": 29,
+    "duration_seconds": 11.15,
+    "issues": [],
+    "count_matches": false
+  },
+  {
+    "country": "MA",
+    "expected": 46981,
+    "valid": 27797,
+    "foreign": 16,
+    "duplicates": 0,
+    "count_difference": 19184,
+    "coverage_percent": 59.1665,
+    "api_requests": 53,
+    "duration_seconds": 33.05,
+    "issues": [
+      {
+        "filters": {
+          "adminCode1": "07"
+        },
+        "reason": "No administrative subdivisions",
+        "expected": 12478
+      },
+      {
+        "filters": {
+          "adminCode1": "09"
+        },
+        "reason": "No administrative subdivisions",
+        "expected": 6667
+      }
+    ],
+    "count_matches": false
+  },
+  {
+    "country": "TR",
+    "expected": 54607,
+    "valid": 54606,
+    "foreign": 1,
+    "duplicates": 0,
+    "count_difference": 1,
+    "coverage_percent": 99.9982,
+    "api_requests": 182,
+    "duration_seconds": 86.89,
+    "issues": [],
+    "count_matches": false
+  }
+]

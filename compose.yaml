@@ -1,0 +1,119 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: geographic_discovery
+      POSTGRES_USER: geographic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-geographic}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U geographic -d geographic_discovery"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - geographic-postgres:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+
+  geographic-discovery:
+    build: .
+    environment:
+      PORT: 3001
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
+      GEONAMES_USERNAME: ${GEONAMES_USERNAME:-}
+      GEONAMES_BASE_URL: ${GEONAMES_BASE_URL:-https://secure.geonames.org}
+      GEONAMES_TIMEOUT_MS: ${GEONAMES_TIMEOUT_MS:-20000}
+      GEONAMES_PAGE_SIZE: ${GEONAMES_PAGE_SIZE:-1000}
+      GEONAMES_MAX_START_ROW: ${GEONAMES_MAX_START_ROW:-5000}
+      GEONAMES_RATE_INTERVAL_MS: ${GEONAMES_RATE_INTERVAL_MS:-250}
+      GEONAMES_RETRY_ATTEMPTS: ${GEONAMES_RETRY_ATTEMPTS:-3}
+      GEONAMES_RETRY_BASE_MS: ${GEONAMES_RETRY_BASE_MS:-400}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "3001:3001"
+
+  search-planner:
+    build:
+      context: .
+      dockerfile: search-planner/Dockerfile
+    environment:
+      PLANNER_HOST: 0.0.0.0
+      PLANNER_PORT: 3003
+      DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
+      GEOGRAPHIC_DISCOVERY_URL: http://geographic-discovery:3001
+      GEOGRAPHIC_DISCOVERY_TIMEOUT_MS: ${GEOGRAPHIC_DISCOVERY_TIMEOUT_MS:-30000}
+      GEOGRAPHIC_PAGE_SIZE: ${GEOGRAPHIC_PAGE_SIZE:-1000}
+      PLANNING_BATCH_SIZE: ${PLANNING_BATCH_SIZE:-250}
+      SEARCH_JOB_LEASE_SECONDS: ${SEARCH_JOB_LEASE_SECONDS:-120}
+      PLANNER_DATABASE_POOL_SIZE: ${PLANNER_DATABASE_POOL_SIZE:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      geographic-discovery:
+        condition: service_started
+    ports:
+      - "3003:3003"
+
+  maps-worker:
+    build:
+      context: .
+      dockerfile: maps-worker/Dockerfile
+    environment:
+      MAPS_WORKER_HOST: 0.0.0.0
+      MAPS_WORKER_PORT: 3004
+      MAPS_WORKER_ID: ${MAPS_WORKER_ID:-maps-worker-1}
+      DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
+      SEARCH_PLANNER_URL: http://search-planner:3003
+      SEARCH_PLANNER_TIMEOUT_MS: ${SEARCH_PLANNER_TIMEOUT_MS:-15000}
+      MAPS_WORKER_DATABASE_POOL_SIZE: ${MAPS_WORKER_DATABASE_POOL_SIZE:-10}
+      MAPS_NAVIGATION_TIMEOUT_MS: ${MAPS_NAVIGATION_TIMEOUT_MS:-30000}
+      MAPS_LOADING_TIMEOUT_MS: ${MAPS_LOADING_TIMEOUT_MS:-45000}
+      MAPS_STAGNATION_TIMEOUT_MS: ${MAPS_STAGNATION_TIMEOUT_MS:-60000}
+      MAPS_SCROLL_SETTLE_MS: ${MAPS_SCROLL_SETTLE_MS:-900}
+      MAPS_POLL_INTERVAL_MS: ${MAPS_POLL_INTERVAL_MS:-1000}
+      MAPS_RETRY_BASE_MS: ${MAPS_RETRY_BASE_MS:-1500}
+      MAPS_NAVIGATION_ATTEMPTS: ${MAPS_NAVIGATION_ATTEMPTS:-2}
+      MAPS_HEADLESS: ${MAPS_HEADLESS:-true}
+      MAPS_BROWSER_LOCALE: ${MAPS_BROWSER_LOCALE:-en-US}
+    stop_grace_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      search-planner:
+        condition: service_started
+    ports:
+      - "3004:3004"
+
+  coverage-engine:
+    build:
+      context: .
+      dockerfile: coverage-engine/Dockerfile
+    environment:
+      COVERAGE_HOST: 0.0.0.0
+      COVERAGE_PORT: 3005
+      DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
+      GEOGRAPHIC_DISCOVERY_URL: http://geographic-discovery:3001
+      SEARCH_PLANNER_URL: http://search-planner:3003
+      MAPS_WORKER_URL: http://maps-worker:3004
+      COVERAGE_MIN_RESOLUTION_DEGREES: ${COVERAGE_MIN_RESOLUTION_DEGREES:-0.08}
+      COVERAGE_MIN_RESOLUTION_FRACTION: ${COVERAGE_MIN_RESOLUTION_FRACTION:-0.5}
+      COVERAGE_MIN_YIELD_PER_MINUTE: ${COVERAGE_MIN_YIELD_PER_MINUTE:-10}
+      COVERAGE_LOW_YIELD_OBSERVATIONS: ${COVERAGE_LOW_YIELD_OBSERVATIONS:-2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      geographic-discovery:
+        condition: service_started
+      search-planner:
+        condition: service_started
+      maps-worker:
+        condition: service_started
+    ports:
+      - "3005:3005"
+
+volumes:
+  geographic-postgres:
