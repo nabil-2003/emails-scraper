@@ -24,6 +24,17 @@ class Semaphore {
     });
   }
 
+  tryAcquire() {
+    if (this.active >= this.max) return null;
+    this.active += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.release();
+    };
+  }
+
   release() {
     this.active = Math.max(0, this.active - 1);
     while (this.active < this.max && this.queue.length) {
@@ -192,23 +203,43 @@ class DomainScheduler {
     return state;
   }
 
-  async acquire(hostname, { shouldStop = () => false, pollMs = 50 } = {}) {
+  tryAcquire(hostname) {
+    const key = String(hostname || '').toLowerCase();
+    const state = this.state(key);
+    const now = this.clock();
+    if (state.active >= this.maxConcurrentPerDomain || now < state.nextAllowedAt) return null;
+    state.active += 1;
+    state.nextAllowedAt = now + this.minDelayMs;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      state.active = Math.max(0, state.active - 1);
+    };
+  }
+
+  delayMs(hostname) {
+    const state = this.domains.get(String(hostname || '').toLowerCase());
+    if (!state) return 0;
+    return Math.max(0, state.nextAllowedAt - this.clock());
+  }
+
+  async acquire(hostname, { shouldStop = () => false, pollMs = 50, signal = null } = {}) {
     const key = String(hostname || '').toLowerCase();
     while (true) {
-      if (shouldStop()) return null;
+      if (shouldStop() || signal?.aborted) return null;
+      const release = this.tryAcquire(key);
+      if (release) return release;
       const state = this.state(key);
       const now = this.clock();
-      if (state.active < this.maxConcurrentPerDomain && now >= state.nextAllowedAt) {
-        state.active += 1;
-        state.nextAllowedAt = now + this.minDelayMs;
-        let released = false;
-        return () => {
-          if (released) return;
-          released = true;
-          state.active = Math.max(0, state.active - 1);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.min(pollMs, Math.max(10, state.nextAllowedAt - now || pollMs)));
+        const finish = () => {
+          clearTimeout(timer);
+          resolve();
         };
-      }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(10, state.nextAllowedAt - now || pollMs))));
+        signal?.addEventListener('abort', finish, { once: true });
+      });
     }
   }
 

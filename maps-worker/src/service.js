@@ -124,6 +124,52 @@ function createWorkerService({
     return getStatus();
   }
 
+  async function release(planId = null) {
+    if (!state) state = await repository.getWorkerState(config.workerId || randomUUID());
+    if (!state.planId && !loopPromise) {
+      return getStatus();
+    }
+    if (planId && state.planId && state.planId !== planId) {
+      throw new WorkerServiceError(
+        'The Maps Worker is assigned to a different plan.',
+        409,
+        'PLAN_MISMATCH'
+      );
+    }
+    const releasingPlanId = state.planId;
+    const releasingExecutionId = activeExecutionId || state.currentExecutionId || null;
+    stopping = true;
+    pauseRequested = false;
+    await browserManager.interruptActivePages();
+    if (loopPromise) await loopPromise;
+
+    if (releasingExecutionId) {
+      const execution = await repository.getExecution(releasingExecutionId);
+      if (execution && ['running', 'paused', 'interrupted', 'waiting_lease'].includes(execution.status)) {
+        await repository.updateExecution(releasingExecutionId, {
+          status: 'interrupted',
+          error: {
+            code: 'WORKER_RELEASED',
+            message: 'Worker released its execution slot for cooperative scheduling; persisted businesses were retained for recovery.'
+          }
+        });
+      }
+    }
+    state = await repository.saveWorkerState({
+      status: 'idle',
+      planId: null,
+      workerId: state.workerId,
+      currentExecutionId: null,
+      retryFailedOnStart: false,
+      lastError: null
+    });
+    activeExecutionId = null;
+    currentJob = null;
+    pauseRequested = false;
+    logger?.info?.({ planId: releasingPlanId, executionId: releasingExecutionId }, 'Maps Worker released active slot');
+    return getStatus();
+  }
+
   async function resume() {
     if (!state?.planId) {
       throw new WorkerServiceError('There is no plan to resume.', 409, 'WORKER_NOT_RESUMABLE');
@@ -490,6 +536,7 @@ function createWorkerService({
     start,
     pause,
     resume,
+    release,
     getStatus,
     getExecution: (executionId) => repository.getExecution(executionId),
     getBusinesses: (executionId, limit, offset) =>

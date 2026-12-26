@@ -49,6 +49,13 @@ function createApp({ repository, planner, service, logger = true }) {
 
   app.post('/worker/pause', async () => service.pause());
   app.post('/worker/resume', async () => reply.code(202).send(await service.resume()));
+  app.post('/worker/release', async (request) => {
+    const planId = request.body && request.body.planId !== undefined ? request.body.planId : null;
+    if (planId !== null && typeof planId !== 'string') {
+      throw new WorkerServiceError('planId must be a string when provided.', 400);
+    }
+    return service.release(planId);
+  });
   app.get('/worker/status', async () => service.getStatus());
 
   app.get('/executions/:executionId', {

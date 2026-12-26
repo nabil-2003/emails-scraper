@@ -179,6 +179,7 @@ function createApp({ repository, service, logger = true }) {
           coverageId: { type: 'string', pattern: UUID_PATTERN },
           planId: { type: 'string', pattern: UUID_PATTERN },
           q: { type: 'string', minLength: 1 },
+          updatedSince: { type: 'string', minLength: 1 },
           limit: { type: 'integer', minimum: 1, maximum: 1000 },
           offset: { type: 'integer', minimum: 0 }
         }
@@ -196,6 +197,7 @@ function createApp({ repository, service, logger = true }) {
       coverageId: request.query.coverageId || null,
       planId: request.query.planId || null,
       q: request.query.q || null,
+      updatedSince: request.query.updatedSince || null,
       limit,
       offset
     });

@@ -527,44 +527,80 @@ class DeduplicationRepository {
     };
     if (filters.country) where.push(`(p.country_code = ${add(filters.country)} OR j.country_code = ${add(filters.country)})`);
     if (filters.city) where.push(`LOWER(COALESCE(cs.coverage_city, p.city_input, j.city_name)) = LOWER(${add(filters.city)})`);
-    if (filters.coverageId) where.push(`cs.coverage_id = ${add(filters.coverageId)}::uuid`);
-    if (filters.planId) where.push(`p.plan_id = ${add(filters.planId)}::uuid`);
+    if (filters.coverageId) {
+      // A coverage session maps keywords to verified search plans. Historical
+      // businesses from those same plans are eligible even when they were
+      // first observed under an earlier coverage session. Never fall back to
+      // city/country matching here.
+      const coverageParam = add(filters.coverageId);
+      const directCoverageParam = add(filters.coverageId);
+      const plansCte = `SELECT plan_entry.value
+          FROM coverage_engine.sessions cov, jsonb_each_text(COALESCE(cov.city_data->'plans', '{}'::jsonb)) AS plan_entry
+          WHERE cov.coverage_id = ${coverageParam}::uuid`;
+      where.push(`(
+        COALESCE(e.plan_id::text, j.plan_id::text) = ANY(ARRAY(${plansCte}))
+        OR EXISTS (
+          SELECT 1
+          FROM ${SCHEMA}.source_observations so
+          JOIN ${SCHEMA}.businesses db ON db.business_id = so.business_id
+          WHERE so.source_system = 'm04'
+            AND so.source_business_id = b.business_id
+            AND (
+              so.source_plan_id::text = ANY(ARRAY(${plansCte}))
+              OR so.coverage_id = ${directCoverageParam}::uuid
+              OR db.source_coverage_ids @> jsonb_build_array(${directCoverageParam}::text)
+              OR (
+                jsonb_typeof(db.source_plan_ids) = 'array'
+                AND db.source_plan_ids ?| ARRAY(${plansCte})
+              )
+            )
+        )
+      )`);
+    }
+    if (filters.planId) where.push(`COALESCE(e.plan_id::text, j.plan_id::text) = ${add(filters.planId)}::text`);
     if (filters.executionId) where.push(`b.execution_id = ${add(filters.executionId)}::uuid`);
     const checkpoint = job.checkpoint || {};
     if (checkpoint.createdAt && checkpoint.businessId) {
       where.push(`(b.created_at, b.business_id) > (${add(checkpoint.createdAt)}::timestamptz, ${add(checkpoint.businessId)}::uuid)`);
     }
-    if (job.mode === 'incremental') {
-      where.push(`NOT EXISTS (SELECT 1 FROM ${SCHEMA}.source_observations o
-        WHERE o.source_system = 'm04' AND o.source_business_id = b.business_id)`);
-    }
+    // Incremental jobs are idempotent: previously observed source rows remain
+    // eligible so verified coverage/plan provenance can be attached to their
+    // existing deduplicated business without creating duplicate observations.
     const limit = add(job.batch_size);
+    const coverageExpr = filters.coverageId
+      ? `${add(filters.coverageId)}::uuid`
+      : 'cs.coverage_id';
     const sql = `
       SELECT b.business_id, b.execution_id, b.search_job_id, b.listing_id, b.place_id,
              b.company_name, b.google_maps_url, b.website, b.phone_number, b.address,
              b.business_category, b.latitude, b.longitude, b.source_query, b.extracted_at,
              b.raw_details, b.created_at,
              b.created_at::text AS cursor_created_at,
-             p.plan_id, p.country_code AS plan_country_code, p.country_input,
+             COALESCE(e.plan_id, j.plan_id) AS plan_id,
+             p.country_code AS plan_country_code, p.country_input,
              p.city_input AS plan_city_input, p.keywords AS plan_keywords,
              j.keyword AS source_keyword, j.city_name AS job_city_name, j.country_code AS job_country_code,
-             cs.coverage_id, cs.coverage_city, cs.coverage_country, cs.boundary
+             ${coverageExpr} AS coverage_id, cs.coverage_city, cs.coverage_country, cs.boundary
       FROM maps_worker.businesses b
       LEFT JOIN maps_worker.executions e ON e.execution_id = b.execution_id
       LEFT JOIN search_planner.search_jobs j ON j.job_id = b.search_job_id
-      LEFT JOIN search_planner.search_plans p ON p.plan_id = e.plan_id
+      LEFT JOIN search_planner.search_plans p ON p.plan_id = COALESCE(e.plan_id, j.plan_id)
       LEFT JOIN LATERAL (
         SELECT s.coverage_id, s.city AS coverage_city, s.country AS coverage_country,
                s.city_data->'geography'->'resolvedCity'->'boundary' AS boundary
-        FROM coverage_engine.sessions s, jsonb_each_text(s.city_data->'plans') cp
-        WHERE cp.value = p.plan_id::text
-        ORDER BY s.created_at LIMIT 1
+        FROM coverage_engine.sessions s, jsonb_each_text(COALESCE(s.city_data->'plans', '{}'::jsonb)) cp
+        WHERE cp.value = COALESCE(e.plan_id, j.plan_id)::text
+        ORDER BY s.created_at DESC LIMIT 1
       ) cs ON TRUE
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY b.created_at, b.business_id
       LIMIT ${limit}`;
     const result = await this.pool.query(sql, params);
-    return result.rows;
+    return result.rows.map((row) => ({
+      ...row,
+      plan_id: row.plan_id || filters.planId || null,
+      coverage_id: row.coverage_id || filters.coverageId || null
+    }));
   }
 
   async acquireLocks(client, normalized) {
@@ -889,8 +925,43 @@ class DeduplicationRepository {
       await this.acquireLocks(client, normalized);
       const observationId = await this.insertSourceObservation(client, sourceRow, normalized, jobId);
       if (!observationId) {
+        // The source observation was already ingested by an earlier job. Still
+        // attach the newly verified execution/plan/coverage provenance to the
+        // existing deduplicated business so historical membership resolves
+        // without duplicating observations or businesses.
+        const existing = await client.query(
+          `SELECT business_id FROM ${SCHEMA}.source_observations
+           WHERE source_system = 'm04' AND source_business_id = $1`,
+          [sourceRow.business_id]
+        );
+        const observedBusinessId = existing.rows[0]?.business_id || null;
+        const existingBusinessId = observedBusinessId
+          ? ((await this.resolveRoot(client, observedBusinessId)) || observedBusinessId)
+          : null;
+        let provenanceUpdated = false;
+        if (existingBusinessId) {
+          const existingRow = await this.getBusinessRow(client, existingBusinessId);
+          if (existingRow) {
+            const executionIds = uniqueAppend(existingRow.source_execution_ids, [sourceRow.execution_id]);
+            const planIds = uniqueAppend(existingRow.source_plan_ids, [sourceRow.plan_id]);
+            const coverageIds = uniqueAppend(existingRow.source_coverage_ids, [sourceRow.coverage_id]);
+            if (
+              executionIds.length !== (existingRow.source_execution_ids || []).length ||
+              planIds.length !== (existingRow.source_plan_ids || []).length ||
+              coverageIds.length !== (existingRow.source_coverage_ids || []).length
+            ) {
+              await this.updateBusinessRow(client, {
+                ...existingRow,
+                source_execution_ids: executionIds,
+                source_plan_ids: planIds,
+                source_coverage_ids: coverageIds
+              });
+              provenanceUpdated = true;
+            }
+          }
+        }
         await client.query('COMMIT');
-        return { skipped: true };
+        return { skipped: true, businessId: existingBusinessId, provenanceUpdated };
       }
       const anomalies = [];
       if (normalized.phoneRaw && normalized.phoneReason === 'invalid_phone') {
@@ -1139,20 +1210,39 @@ class DeduplicationRepository {
     return this.resolveRoot(client, businessId);
   }
 
-  async listBusinesses({ country, city, coverageId, planId, q, limit, offset }) {
+  async listBusinesses({ country, city, coverageId, planId, q, updatedSince, limit, offset }) {
     const params = [];
     const where = [`b.status = 'active'`];
     const add = (value) => { params.push(value); return `$${params.length}`; };
     if (country) where.push(`b.country_code = ${add(country)}`);
     if (city) where.push(`b.normalized_city = ${add(city)}`);
-    if (coverageId) where.push(`b.source_coverage_ids @> jsonb_build_array(${add(coverageId)}::text)`);
+    if (coverageId) {
+      // Verified coverage -> plan provenance includes historical businesses
+      // observed under an earlier coverage for the same plan(s).
+      const coverageParam = add(coverageId);
+      const planParam = add(coverageId);
+      const plansSql = `SELECT plan_entry.value
+          FROM coverage_engine.sessions cov, jsonb_each_text(COALESCE(cov.city_data->'plans', '{}'::jsonb)) AS plan_entry
+          WHERE cov.coverage_id = ${planParam}::uuid`;
+      where.push(`(
+        b.source_coverage_ids @> jsonb_build_array(${coverageParam}::text)
+        OR (
+          jsonb_typeof(b.source_plan_ids) = 'array'
+          AND b.source_plan_ids ?| ARRAY(${plansSql})
+        )
+      )`);
+    }
     if (planId) where.push(`b.source_plan_ids @> jsonb_build_array(${add(planId)}::text)`);
     if (q) where.push(`(b.canonical_name ILIKE ${add(`%${q}%`)} OR b.normalized_name % ${add(q)})`);
+    if (updatedSince) where.push(`b.updated_at >= ${add(updatedSince)}::timestamptz`);
     const whereSql = `WHERE ${where.join(' AND ')}`;
+    const orderSql = updatedSince
+      ? 'ORDER BY b.updated_at ASC, b.business_id ASC'
+      : 'ORDER BY b.last_observed_at DESC NULLS LAST, b.business_id';
     const count = await this.pool.query(`SELECT COUNT(*)::int AS total FROM ${SCHEMA}.businesses b ${whereSql}`, params);
     const rows = await this.pool.query(
       `SELECT b.* FROM ${SCHEMA}.businesses b ${whereSql}
-       ORDER BY b.last_observed_at DESC NULLS LAST, b.business_id LIMIT ${add(limit)} OFFSET ${add(offset)}`,
+       ${orderSql} LIMIT ${add(limit)} OFFSET ${add(offset)}`,
       params
     );
     return { total: count.rows[0].total, items: rows.rows.map(businessToJson) };

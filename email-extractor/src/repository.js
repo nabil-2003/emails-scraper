@@ -202,6 +202,27 @@ function associationStatusRankSql(column) {
   return `CASE ${column} WHEN 'confirmed' THEN 4 WHEN 'likely' THEN 3 WHEN 'uncertain' THEN 2 ELSE 1 END`;
 }
 
+function addBusinessProvenanceConditions(conditions, add, alias, { sourceSessionId = null, planId = null } = {}) {
+  if (planId) {
+    conditions.push(`${alias}.source_plan_ids @> jsonb_build_array(${add(planId)}::text)`);
+  }
+  if (sourceSessionId) {
+    const directCoverage = add(sourceSessionId);
+    const coverageForPlans = add(sourceSessionId);
+    const plansSql = `SELECT plan_entry.value
+        FROM coverage_engine.sessions cov,
+             jsonb_each_text(COALESCE(cov.city_data->'plans', '{}'::jsonb)) AS plan_entry
+        WHERE cov.coverage_id = ${coverageForPlans}::uuid`;
+    conditions.push(`(
+      ${alias}.source_coverage_ids @> jsonb_build_array(${directCoverage}::text)
+      OR (
+        jsonb_typeof(${alias}.source_plan_ids) = 'array'
+        AND ${alias}.source_plan_ids ?| ARRAY(${plansSql})
+      )
+    )`);
+  }
+}
+
 class EmailExtractorRepository {
   constructor(pool) {
     this.pool = pool;
@@ -360,9 +381,13 @@ class EmailExtractorRepository {
       const normalizedCity = normalizeCity(city);
       existsConditions.push(`(LOWER(b2.city) = LOWER(${add(city)}) OR b2.normalized_city = ${add(normalizedCity)})`);
     }
+    if (filters.businessIds) existsConditions.push(`b2.business_id = ANY(${add(filters.businessIds)}::uuid[])`);
     if (filters.businessId) existsConditions.push(`b2.business_id = ${add(filters.businessId)}::uuid`);
+    if (filters.planId) existsConditions.push(`b2.source_plan_ids @> jsonb_build_array(${add(filters.planId)}::text)`);
     if (filters.sourceSessionId) {
-      existsConditions.push(`b2.source_coverage_ids @> jsonb_build_array(${add(filters.sourceSessionId)}::text)`);
+      addBusinessProvenanceConditions(existsConditions, add, 'b2', {
+        sourceSessionId: filters.sourceSessionId
+      });
     }
     const websiteConditions = [];
     if (filters.websiteId) websiteConditions.push(`w.website_id = ${add(filters.websiteId)}::uuid`);
@@ -371,7 +396,7 @@ class EmailExtractorRepository {
       const domain = String(filters.domain).toLowerCase().replace(/^www\./, '');
       websiteConditions.push(`(w.registered_domain = ${add(domain)} OR w.hostname = ${add(domain)})`);
     }
-    if (mode === 'incremental') {
+    if (mode === 'incremental' && !filters.businessId && !filters.businessIds) {
       websiteConditions.push(`NOT EXISTS (
         SELECT 1 FROM ${SCHEMA}.website_tasks wt
         JOIN ${SCHEMA}.jobs j ON j.job_id = wt.job_id
@@ -400,6 +425,7 @@ class EmailExtractorRepository {
       FROM deduplication.websites w
       LEFT JOIN deduplication.business_websites bw ON bw.website_id = w.website_id
       LEFT JOIN deduplication.businesses b ON b.business_id = bw.business_id AND b.status = 'active'
+        AND (${existsSql.replace(/\bb2\./g, 'b.')})
       WHERE EXISTS (
         SELECT 1 FROM deduplication.business_websites bw2
         JOIN deduplication.businesses b2 ON b2.business_id = bw2.business_id AND b2.status = 'active'
@@ -542,12 +568,14 @@ class EmailExtractorRepository {
     const activeJobs = `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')`;
     await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks
-       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
        WHERE status = 'running' AND job_id IN (${activeJobs}) AND ${leaseCondition}`
     );
     await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks
-       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
        WHERE status = 'running' AND job_id IN (${activeJobs}) AND ${leaseCondition}`
     );
     return running.rows.map((row) => row.job_id);
@@ -569,6 +597,7 @@ class EmailExtractorRepository {
          attempts = wt.attempts + 1,
          lease_owner = $3,
          lease_expires_at = NOW() + ($4::int * INTERVAL '1 second'),
+         lease_generation = wt.lease_generation + 1,
          started_at = COALESCE(wt.started_at, NOW()),
          updated_at = NOW()
        FROM candidates c
@@ -584,16 +613,33 @@ class EmailExtractorRepository {
     return result.rows[0] || null;
   }
 
-  async renewWebsiteTaskLease(taskId, workerId, leaseSeconds) {
-    await this.pool.query(
+  async renewWebsiteTaskLease(taskId, workerId, leaseSeconds, leaseGeneration = null) {
+    const params = [taskId, workerId, leaseSeconds];
+    const fence = leaseGeneration == null ? '' : ' AND lease_generation = $4';
+    if (leaseGeneration != null) params.push(leaseGeneration);
+    const result = await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks SET lease_expires_at = NOW() + ($3::int * INTERVAL '1 second'), updated_at = NOW()
-       WHERE task_id = $1 AND lease_owner = $2 AND status = 'running'`,
-      [taskId, workerId, leaseSeconds]
+       WHERE task_id = $1 AND lease_owner = $2 AND status = 'running'${fence}
+       RETURNING task_id`,
+      params
     );
+    return result.rowCount > 0;
   }
 
-  async updateWebsiteTaskProgress(taskId, { checkpoint, metrics, pagesDiscovered, pagesCompleted, pagesFailed, emailsFound }) {
-    await this.pool.query(
+  async updateWebsiteTaskProgress(taskId, { checkpoint, metrics, pagesDiscovered, pagesCompleted, pagesFailed, emailsFound, workerId = null, leaseGeneration = null }) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [
+      taskId,
+      checkpoint === undefined ? null : JSON.stringify(checkpoint),
+      metrics === undefined ? null : JSON.stringify(metrics),
+      pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null
+    ];
+    let fence = '';
+    if (fenced) {
+      params.push(workerId, leaseGeneration);
+      fence = ' AND status = \'running\' AND lease_owner = $8 AND lease_generation = $9';
+    }
+    const result = await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks SET
          checkpoint = COALESCE($2::jsonb, checkpoint),
          metrics = COALESCE($3::jsonb, metrics),
@@ -602,20 +648,29 @@ class EmailExtractorRepository {
          pages_failed = COALESCE($6::int, pages_failed),
          emails_found = COALESCE($7::int, emails_found),
          updated_at = NOW()
-       WHERE task_id = $1`,
-      [
-        taskId,
-        checkpoint === undefined ? null : JSON.stringify(checkpoint),
-        metrics === undefined ? null : JSON.stringify(metrics),
-        pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null
-      ]
+       WHERE task_id = $1${fence}
+       RETURNING task_id`,
+      params
     );
+    return result.rowCount > 0;
   }
 
   async completeWebsiteTask(taskId, {
     status = 'completed', terminationReason = null, failureReason = null, lastError = null,
-    metrics = {}, checkpoint = {}, pagesDiscovered, pagesCompleted, pagesFailed, emailsFound, nextAttemptAt = null
+    metrics = {}, checkpoint = {}, pagesDiscovered, pagesCompleted, pagesFailed,    emailsFound, nextAttemptAt = null, workerId = null, leaseGeneration = null
   }) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [
+      taskId, status, terminationReason, failureReason, lastError,
+      JSON.stringify(metrics || {}), JSON.stringify(checkpoint || {}),
+      pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null,
+      nextAttemptAt
+    ];
+    let fence = '';
+    if (fenced) {
+      params.push(workerId, leaseGeneration);
+      fence = ' AND status = \'running\' AND lease_owner = $13 AND lease_generation = $14';
+    }
     const result = await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks SET
          status = $2,
@@ -633,28 +688,28 @@ class EmailExtractorRepository {
          lease_expires_at = NULL,
          finished_at = CASE WHEN $2 IN ('completed', 'failed', 'skipped') THEN NOW() ELSE finished_at END,
          updated_at = NOW()
-       WHERE task_id = $1 RETURNING *`,
-      [
-        taskId, status, terminationReason, failureReason, lastError,
-        JSON.stringify(metrics || {}), JSON.stringify(checkpoint || {}),
-        pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null,
-        nextAttemptAt
-      ]
+       WHERE task_id = $1${fence} RETURNING *`,
+      params
     );
     return result.rows[0] || null;
   }
 
-  async releaseWebsiteTask(taskId, { decrementAttempt = false } = {}) {
-    await this.pool.query(
+  async releaseWebsiteTask(taskId, { decrementAttempt = false, workerId = null, leaseGeneration = null } = {}) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [taskId, decrementAttempt];
+    const fence = fenced ? ' AND status = \'running\' AND lease_owner = $3 AND lease_generation = $4' : '';
+    if (fenced) params.push(workerId, leaseGeneration);
+    const result = await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks SET
          status = 'pending',
          attempts = CASE WHEN $2::boolean THEN GREATEST(0, attempts - 1) ELSE attempts END,
          lease_owner = NULL,
          lease_expires_at = NULL,
          updated_at = NOW()
-       WHERE task_id = $1`,
-      [taskId, decrementAttempt]
+       WHERE task_id = $1${fence}`,
+      params
     );
+    return result.rowCount > 0;
   }
 
   async createPageTask({
@@ -697,6 +752,7 @@ class EmailExtractorRepository {
          attempts = pt.attempts + 1,
          lease_owner = $2,
          lease_expires_at = NOW() + ($3::int * INTERVAL '1 second'),
+         lease_generation = pt.lease_generation + 1,
          updated_at = NOW()
        FROM candidate c
        WHERE pt.page_task_id = c.page_task_id
@@ -709,8 +765,20 @@ class EmailExtractorRepository {
   async completePageTask(pageTaskId, {
     httpStatus = null, contentType = null, finalUrl = null, redirectChain = [],
     fetchMethod = null, cacheHit = false, isJsRendered = false, responseBytes = null,
-    elapsedMs = null, extractedCount = 0, discoveredCount = 0, metadata = {}
+    elapsedMs = null, extractedCount = 0, discoveredCount = 0, metadata = {},
+    workerId = null, leaseGeneration = null
   }) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [
+      pageTaskId, httpStatus, contentType, finalUrl, JSON.stringify(redirectChain || []),
+      fetchMethod, Boolean(cacheHit), Boolean(isJsRendered), responseBytes, elapsedMs,
+      extractedCount, discoveredCount, JSON.stringify(metadata || {})
+    ];
+    let fence = '';
+    if (fenced) {
+      params.push(workerId, leaseGeneration);
+      fence = ' AND status = \'running\' AND lease_owner = $14 AND lease_generation = $15';
+    }
     const result = await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks SET
          status = 'completed',
@@ -732,12 +800,8 @@ class EmailExtractorRepository {
          lease_owner = NULL,
          lease_expires_at = NULL,
          updated_at = NOW()
-       WHERE page_task_id = $1 RETURNING *`,
-      [
-        pageTaskId, httpStatus, contentType, finalUrl, JSON.stringify(redirectChain || []),
-        fetchMethod, Boolean(cacheHit), Boolean(isJsRendered), responseBytes, elapsedMs,
-        extractedCount, discoveredCount, JSON.stringify(metadata || {})
-      ]
+       WHERE page_task_id = $1${fence} RETURNING *`,
+      params
     );
     return result.rows[0] || null;
   }
@@ -745,8 +809,21 @@ class EmailExtractorRepository {
   async failPageTask(pageTaskId, {
     status = 'failed', httpStatus = null, contentType = null, finalUrl = null,
     redirectChain = [], fetchMethod = null, failureReason = null, errorMessage = null,
-    elapsedMs = null, nextAttemptAt = null, metadata = null
+    elapsedMs = null, nextAttemptAt = null, metadata = null,
+    workerId = null, leaseGeneration = null
   }) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [
+      pageTaskId, status, httpStatus, contentType, finalUrl,
+      redirectChain && redirectChain.length ? JSON.stringify(redirectChain) : null,
+      fetchMethod, failureReason, errorMessage, elapsedMs,
+      metadata ? JSON.stringify(metadata) : null, nextAttemptAt
+    ];
+    let fence = '';
+    if (fenced) {
+      params.push(workerId, leaseGeneration);
+      fence = ' AND status = \'running\' AND lease_owner = $13 AND lease_generation = $14';
+    }
     const result = await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks SET
          status = $2,
@@ -764,45 +841,55 @@ class EmailExtractorRepository {
          lease_owner = NULL,
          lease_expires_at = NULL,
          updated_at = NOW()
-       WHERE page_task_id = $1 RETURNING *`,
-      [
-        pageTaskId, status, httpStatus, contentType, finalUrl,
-        redirectChain && redirectChain.length ? JSON.stringify(redirectChain) : null,
-        fetchMethod, failureReason, errorMessage, elapsedMs,
-        metadata ? JSON.stringify(metadata) : null, nextAttemptAt
-      ]
+       WHERE page_task_id = $1${fence} RETURNING *`,
+      params
     );
     return result.rows[0] || null;
   }
 
-  async releasePageTask(pageTaskId, { decrementAttempt = true } = {}) {
-    await this.pool.query(
+  async releasePageTask(pageTaskId, { decrementAttempt = true, workerId = null, leaseGeneration = null } = {}) {
+    const fenced = workerId != null && leaseGeneration != null;
+    const params = [pageTaskId, decrementAttempt];
+    const fence = fenced ? ' AND status = \'running\' AND lease_owner = $3 AND lease_generation = $4' : '';
+    if (fenced) params.push(workerId, leaseGeneration);
+    const result = await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks SET
          status = 'pending',
          attempts = CASE WHEN $2::boolean THEN GREATEST(0, attempts - 1) ELSE attempts END,
          lease_owner = NULL,
          lease_expires_at = NULL,
          updated_at = NOW()
-       WHERE page_task_id = $1`,
-      [pageTaskId, decrementAttempt]
+       WHERE page_task_id = $1${fence}`,
+      params
     );
+    return result.rowCount > 0;
   }
 
   async reclaimExpiredTasks(jobId) {
     await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks
-       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
        WHERE job_id = $1 AND status = 'running'
          AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`,
       [jobId]
     );
     await this.pool.query(
       `UPDATE ${SCHEMA}.website_tasks
-       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
        WHERE job_id = $1 AND status = 'running'
          AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`,
       [jobId]
     );
+  }
+
+  async reclaimExpiredRunningTasks() {
+    const jobs = await this.pool.query(
+      `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')`
+    );
+    for (const row of jobs.rows) await this.reclaimExpiredTasks(row.job_id);
+    return jobs.rows.length;
   }
 
   async getNextPageTaskDueAt(websiteTaskId) {
@@ -846,6 +933,24 @@ class EmailExtractorRepository {
       [jobId]
     );
     return result.rows[0];
+  }
+
+  async listSettledBusinessIds(jobId, businessIds = []) {
+    if (!Array.isArray(businessIds) || businessIds.length === 0) return [];
+    const result = await this.pool.query(
+      `SELECT requested.id AS business_id
+       FROM unnest($2::uuid[]) AS requested(id)
+       WHERE NOT EXISTS (
+         SELECT 1
+         FROM ${SCHEMA}.website_tasks wt
+         CROSS JOIN LATERAL jsonb_array_elements(COALESCE(wt.businesses, '[]'::jsonb)) AS elem
+         WHERE wt.job_id = $1
+           AND elem->>'businessId' = requested.id::text
+           AND wt.status IN ('pending', 'running', 'deferred')
+       )`,
+      [jobId, businessIds]
+    );
+    return result.rows.map((row) => row.business_id);
   }
 
   async getWebsiteTaskEmailsFound(websiteTaskId) {
@@ -1069,7 +1174,7 @@ class EmailExtractorRepository {
     );
   }
 
-  async getJobQualityInputs(jobId) {
+  async getJobQualityInputs(jobId, emailIds = null) {
     const result = await this.pool.query(
       `SELECT o.email_id, o.website_id, o.source_url, o.page_kind, o.extraction_method,
               o.website_task_id, o.page_task_id, wt.businesses,
@@ -1085,8 +1190,8 @@ class EmailExtractorRepository {
        LEFT JOIN ${SCHEMA}.page_tasks pt ON pt.page_task_id = o.page_task_id
        LEFT JOIN ${SCHEMA}.business_emails be
          ON be.email_id = o.email_id AND be.website_id = o.website_id
-       WHERE o.job_id = $1`,
-      [jobId]
+       WHERE o.job_id = $1 AND ($2::uuid[] IS NULL OR o.email_id = ANY($2::uuid[]))`,
+      [jobId, emailIds]
     );
     return result.rows;
   }
@@ -1236,7 +1341,7 @@ class EmailExtractorRepository {
     );
   }
 
-  async getPendingEmailsForJob(jobId) {
+  async getPendingEmailsForJob(jobId, limit = 200) {
     const result = await this.pool.query(
       `SELECT DISTINCT e.* FROM ${SCHEMA}.emails e
        JOIN ${SCHEMA}.email_observations o ON o.email_id = e.email_id
@@ -1244,8 +1349,8 @@ class EmailExtractorRepository {
          AND (e.validation_status = 'pending'
               OR (e.validation_status = 'temporary_failure'
                   AND (e.next_validation_at IS NULL OR e.next_validation_at <= NOW())))
-       ORDER BY e.normalized_email`,
-      [jobId]
+       ORDER BY e.normalized_email LIMIT $2`,
+      [jobId, limit]
     );
     return result.rows;
   }
@@ -1275,7 +1380,7 @@ class EmailExtractorRepository {
   }
 
   async listWebsites({ country = null, city = null, domain = null, websiteId = null,
-    sourceSessionId = null, extractionStatus = null, taskStatus = null, isSocial = null,
+    sourceSessionId = null, planId = null, extractionStatus = null, taskStatus = null, isSocial = null,
     limit = 100, offset = 0 } = {}) {
     const params = [];
     const where = [];
@@ -1296,9 +1401,10 @@ class EmailExtractorRepository {
       const c = String(city);
       businessConditions.push(`(LOWER(b.city) = LOWER(${add(c)}) OR b.normalized_city = ${add(normalizeCity(c))})`);
     }
-    if (sourceSessionId) {
-      businessConditions.push(`b.source_coverage_ids @> jsonb_build_array(${add(sourceSessionId)}::text)`);
-    }
+    addBusinessProvenanceConditions(businessConditions, add, 'b', {
+      sourceSessionId,
+      planId
+    });
     if (businessConditions.length) {
       where.push(`EXISTS (
         SELECT 1 FROM deduplication.business_websites bwf
@@ -1415,7 +1521,7 @@ class EmailExtractorRepository {
 
   async listEmails({
     country = null, city = null, businessId = null, websiteId = null,
-    sourceSessionId = null, validationStatus = null, jobId = null, role = null,
+    sourceSessionId = null, planId = null, validationStatus = null, jobId = null, role = null,
     associationStatus = null, q = null, limit = 100, offset = 0
   } = {}) {
     const params = [];
@@ -1449,9 +1555,10 @@ class EmailExtractorRepository {
       const c = String(city);
       businessConditions.push(`(LOWER(b.city) = LOWER(${add(c)}) OR b.normalized_city = ${add(normalizeCity(c))})`);
     }
-    if (sourceSessionId) {
-      businessConditions.push(`b.source_coverage_ids @> jsonb_build_array(${add(sourceSessionId)}::text)`);
-    }
+    addBusinessProvenanceConditions(businessConditions, add, 'b', {
+      sourceSessionId,
+      planId
+    });
     if (businessConditions.length) {
       where.push(`EXISTS (
         SELECT 1 FROM ${SCHEMA}.business_emails bec
@@ -1677,7 +1784,7 @@ class EmailExtractorRepository {
 
   async listLeads({
     country = null, city = null, businessId = null, websiteId = null,
-    sourceSessionId = null, jobId = null, validationStatus = 'domain_valid',
+    sourceSessionId = null, planId = null, jobId = null, validationStatus = 'domain_valid',
     minScore = null, limit = 100, offset = 0
   } = {}) {
     const params = [];
@@ -1694,9 +1801,10 @@ class EmailExtractorRepository {
       const c = String(city);
       where.push(`(LOWER(b.city) = LOWER(${add(c)}) OR b.normalized_city = ${add(normalizeCity(c))})`);
     }
-    if (sourceSessionId) {
-      where.push(`b.source_coverage_ids @> jsonb_build_array(${add(sourceSessionId)}::text)`);
-    }
+    addBusinessProvenanceConditions(where, add, 'b', {
+      sourceSessionId,
+      planId
+    });
     if (businessId) where.push(`b.business_id = ${add(businessId)}::uuid`);
     if (websiteId) where.push(`be.website_id = ${add(websiteId)}::uuid`);
     const jobCondition = jobId
@@ -1832,6 +1940,13 @@ class EmailExtractorRepository {
     const result = await this.pool.query(
       `SELECT
          (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1) AS websites_total,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.emails e WHERE EXISTS (
+           SELECT 1 FROM ${SCHEMA}.email_observations o WHERE o.job_id=$1 AND o.email_id=e.email_id)
+           AND (e.validation_status='pending' OR (e.validation_status='temporary_failure'
+             AND (e.next_validation_at IS NULL OR e.next_validation_at<=NOW())))) AS validation_backlog,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.emails e WHERE EXISTS (
+           SELECT 1 FROM ${SCHEMA}.email_observations o WHERE o.job_id=$1 AND o.email_id=e.email_id)
+           AND e.validation_status='temporary_failure' AND e.next_validation_at>NOW()) AS validation_deferred,
          (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'pending') AS websites_pending,
          (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'running') AS websites_running,
          (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'completed') AS websites_completed,

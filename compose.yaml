@@ -204,5 +204,82 @@ services:
     ports:
       - "3007:3007"
 
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-copilot}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-copilot}
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+
+  copilot-scheduler:
+    build:
+      context: .
+      dockerfile: copilot-scheduler/Dockerfile
+    environment:
+      COPILOT_SCHEDULER_HOST: 0.0.0.0
+      COPILOT_SCHEDULER_PORT: 3008
+      COPILOT_SCHEDULER_OWNER_ID: ${COPILOT_SCHEDULER_OWNER_ID:-copilot-scheduler-1}
+      DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
+      COPILOT_SCHEDULER_DATABASE_POOL_SIZE: ${COPILOT_SCHEDULER_DATABASE_POOL_SIZE:-10}
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-copilot}:${RABBITMQ_DEFAULT_PASS:-copilot}@rabbitmq:5672
+      COPILOT_SCHEDULER_RABBITMQ_PREFETCH: ${COPILOT_SCHEDULER_RABBITMQ_PREFETCH:-5}
+      COPILOT_SCHEDULER_RABBITMQ_RECONNECT_MS: ${COPILOT_SCHEDULER_RABBITMQ_RECONNECT_MS:-2000}
+      COPILOT_SCHEDULER_QUANTUM_SECONDS: ${COPILOT_SCHEDULER_QUANTUM_SECONDS:-600}
+      COPILOT_SCHEDULER_LEASE_SECONDS: ${COPILOT_SCHEDULER_LEASE_SECONDS:-30}
+      COPILOT_SCHEDULER_LEASE_RENEW_INTERVAL_MS: ${COPILOT_SCHEDULER_LEASE_RENEW_INTERVAL_MS:-10000}
+      COPILOT_SCHEDULER_POLL_INTERVAL_MS: ${COPILOT_SCHEDULER_POLL_INTERVAL_MS:-2000}
+      COPILOT_SCHEDULER_RECONCILE_INTERVAL_MS: ${COPILOT_SCHEDULER_RECONCILE_INTERVAL_MS:-30000}
+      COPILOT_SCHEDULER_PREEMPTION_POLL_MS: ${COPILOT_SCHEDULER_PREEMPTION_POLL_MS:-500}
+      COPILOT_SCHEDULER_PREEMPTION_CONFIRMATION_TIMEOUT_MS: ${COPILOT_SCHEDULER_PREEMPTION_CONFIRMATION_TIMEOUT_MS:-5000}
+      COPILOT_SCHEDULER_MAPS_WORKER_SLOTS: ${COPILOT_SCHEDULER_MAPS_WORKER_SLOTS:-1}
+      COPILOT_SCHEDULER_DEDUP_CONCURRENCY: ${COPILOT_SCHEDULER_DEDUP_CONCURRENCY:-1}
+      COPILOT_SCHEDULER_EXTRACTION_BATCH_SIZE: ${COPILOT_SCHEDULER_EXTRACTION_BATCH_SIZE:-100}
+      COPILOT_SCHEDULER_EXTRACTION_CONCURRENCY: ${COPILOT_SCHEDULER_EXTRACTION_CONCURRENCY:-1}
+      COPILOT_SCHEDULER_EXTRACTION_WORKER_CAPACITY: ${COPILOT_SCHEDULER_EXTRACTION_WORKER_CAPACITY:-20}
+      COPILOT_SCHEDULER_BROWSER_CAPACITY: ${COPILOT_SCHEDULER_BROWSER_CAPACITY:-2}
+      COPILOT_SCHEDULER_MIN_FREE_MEMORY_RATIO: ${COPILOT_SCHEDULER_MIN_FREE_MEMORY_RATIO:-0.03}
+      COPILOT_SCHEDULER_RETRY_BASE_MS: ${COPILOT_SCHEDULER_RETRY_BASE_MS:-5000}
+      COPILOT_SCHEDULER_RETRY_MAX_DELAY_MS: ${COPILOT_SCHEDULER_RETRY_MAX_DELAY_MS:-300000}
+      COPILOT_SCHEDULER_MAX_RETRIES: ${COPILOT_SCHEDULER_MAX_RETRIES:-5}
+      COPILOT_SCHEDULER_REQUEST_TIMEOUT_MS: ${COPILOT_SCHEDULER_REQUEST_TIMEOUT_MS:-30000}
+      GEOGRAPHIC_DISCOVERY_URL: http://geographic-discovery:3001
+      SEARCH_PLANNER_URL: http://search-planner:3003
+      MAPS_WORKER_URL: http://maps-worker:3004
+      COVERAGE_ENGINE_URL: http://coverage-engine:3005
+      DEDUPLICATION_URL: http://deduplication:3006
+      EMAIL_EXTRACTOR_URL: http://email-extractor:3007
+      EXTRACTOR_INCLUDE_SOCIAL: ${EXTRACTOR_INCLUDE_SOCIAL:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      geographic-discovery:
+        condition: service_started
+      search-planner:
+        condition: service_started
+      maps-worker:
+        condition: service_started
+      coverage-engine:
+        condition: service_started
+      deduplication:
+        condition: service_started
+      email-extractor:
+        condition: service_started
+    ports:
+      - "3008:3008"
+
 volumes:
   geographic-postgres:
+  rabbitmq-data:

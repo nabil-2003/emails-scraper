@@ -733,6 +733,32 @@ test('M07 service integration against PostgreSQL and deterministic HTTP fixtures
       }
     });
 
+    await t.test('business batches isolate membership, deduplicate shared tasks and reuse cache', async () => {
+      const selected = await repository.selectEligibleWebsites(pool, { mode: 'incremental',
+        filters: { businessIds: [targaBusinessId, inaraBusinessId] } });
+      assert.equal(selected.rows.length, 1);
+      assert.equal(selected.rows[0].website_id, sharedWebsiteId);
+      assert.deepEqual(selected.rows[0].businesses.map(b => b.businessId).sort(),
+        [targaBusinessId, inaraBusinessId].sort());
+      const isolated = await repository.selectEligibleWebsites(pool, { mode: 'incremental',
+        filters: { businessIds: [targaBusinessId] } });
+      assert.deepEqual(isolated.rows[0].businesses.map(b => b.businessId), [targaBusinessId]);
+      const key = `batch-cache-${randomUUID()}`;
+      const input = { mode: 'incremental', idempotencyKey: key,
+        filters: { businessIds: [targaBusinessId, inaraBusinessId] } };
+      const result = await service.createJob(input);
+      fixture.jobIds.push(result.job.job_id);
+      assert.equal(result.websiteCount, 1);
+      assert.equal((await service.createJob(input)).job.job_id, result.job.job_id);
+      assert.equal((await waitForJobDone(repository, result.job.job_id)).status, 'completed');
+      const live = (await service.getJobStatus(result.job.job_id)).liveMetrics;
+      assert.ok(live.cache_hits > 0);
+      const tasks = await pool.query(`SELECT businesses FROM email_extractor.website_tasks WHERE job_id=$1`, [result.job.job_id]);
+      assert.equal(tasks.rows.length, 1);
+      assert.deepEqual(tasks.rows[0].businesses.map(b => b.businessId).sort(),
+        [targaBusinessId, inaraBusinessId].sort());
+    });
+
     await t.test('repeated backfill is idempotent and reuses persistent cache', async () => {
       const before = await repository.getRegistrySummary();
       const websiteCountsBefore = await pool.query(

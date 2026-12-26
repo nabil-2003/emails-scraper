@@ -3,6 +3,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const {fingerprint,initialCenters,splitBounds,centerOf,priority,shouldSplit,nextZoom,sampleNeighborhoods}=require('./algorithm');
+const {ensureZoneWorker}=require('./worker-recovery');
 const S='coverage_engine';
 const delay=(ms)=>new Promise(resolve=>setTimeout(resolve,ms));
 async function migrate(pool) {
@@ -104,13 +105,13 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
       execution=r.rows[0];
       if(execution&&['complete','partial','blocked','failed'].includes(execution.status)) break;
       const sessionNow=await get(session.coverage_id);
-      if(sessionNow.status==='paused') return;
-      if(!execution) {
-        const worker=await api(config.workerUrl,'/worker/status');
-        if(!worker.active) {
-          try { await api(config.workerUrl,'/worker/start',{planId:zone.plan_id}); }
-          catch(error) { if(!String(error.message).startsWith('409 ')) throw error; }
-        }
+      if(sessionNow.status!=='running') return;
+      const workerState=await ensureZoneWorker({api,workerUrl:config.workerUrl,plannerUrl:config.plannerUrl,planId:zone.plan_id});
+      if(workerState.waiting) {
+        await pool.query(`UPDATE ${S}.sessions SET error=$2,updated_at=now() WHERE coverage_id=$1`,
+          [session.coverage_id,JSON.stringify({code:workerState.reason,zoneId:zone.zone_id,planId:zone.plan_id})]);
+      } else if(sessionNow.error?.code?.startsWith('WORKER_')) {
+        await pool.query(`UPDATE ${S}.sessions SET error=NULL,updated_at=now() WHERE coverage_id=$1`,[session.coverage_id]);
       }
       await delay(config.pollMs);
     }
@@ -226,7 +227,10 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
             if(deferred.rows[0].n===outstanding.rows[0].n) {
               await pool.query(`UPDATE ${S}.zones SET status='skipped_converged',updated_at=now()
                 WHERE coverage_id=$1 AND status='deferred'`,[id]);
-            } else { await delay(config.pollMs); }
+            } else {
+              await pool.query(`UPDATE ${S}.zones SET status='queued',updated_at=now() WHERE coverage_id=$1 AND status='running'`,[id]);
+              await delay(config.pollMs);
+            }
             continue;
           }
           await pool.query(`UPDATE ${S}.sessions SET status='converged',convergence_reason='all_generated_cells_evaluated_at_configured_resolution_or_low_yield',finished_at=now(),updated_at=now() WHERE coverage_id=$1`,[id]);
@@ -256,8 +260,8 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
     return r.rows[0]||null;
   }
   async function resume(id) {
-    const r=await pool.query(`UPDATE ${S}.sessions SET status='running',error=NULL,updated_at=now() WHERE coverage_id=$1 AND status IN ('paused','failed') RETURNING *`,[id]);
-    if(r.rows[0]) {
+    const r=await pool.query(`UPDATE ${S}.sessions SET status='running',error=NULL,updated_at=now() WHERE coverage_id=$1 AND status IN ('paused','failed','running') RETURNING *`,[id]);
+    if(r.rows[0] && !active.has(id)) {
       await pool.query(`UPDATE ${S}.zones SET status='queued',updated_at=now() WHERE coverage_id=$1
         AND (status='running' OR (status='partial' AND COALESCE(metrics->>'continuationApplied','false')<>'true'))`,[id]);
       schedule(id);
