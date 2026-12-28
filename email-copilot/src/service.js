@@ -1,7 +1,7 @@
 'use strict';
 
 const { parseTargetAudience } = require('./scopes');
-const { dedupeKey, deliveryPayload, enrichPayload, chunk, acknowledgement } = require('./leads');
+const { dedupeKey, deliveryPayload, enrichPayload, acknowledgement } = require('./leads');
 const { DependencyError } = require('./errors');
 
 const START_STATUSES = new Set(['active', 'running']);
@@ -306,7 +306,8 @@ function createService({
           dedupeKey: key,
           companyName: payload.companyName,
           email: payload.email,
-          payload
+          payload,
+          now
         });
         if (saved.inserted) inserted += 1;
       }
@@ -354,11 +355,23 @@ function createService({
     const parents = await repository.listExternalCopilots();
     for (const parent of parents) {
       if (parent.remoteStoppedAt) continue;
-      const pending = await repository.listPendingCandidates(parent.externalId, config.deliveryBatchSize);
-      if (!pending.length) continue;
-      const [first] = chunk(pending, config.deliveryBatchSize);
-      if (!first?.length) continue;
-      await repository.createBatch({ externalId: parent.externalId, candidates: first, now });
+      const children = await repository.listChildren(parent.externalId);
+      let finished = children.length > 0;
+      for (const child of children) {
+        if (!child.m08CopilotId || statusOf((await scheduler.getCopilot(child.m08CopilotId))?.status) !== 'completed') {
+          finished = false;
+          break;
+        }
+      }
+      const batchSize = Math.min(100, config.deliveryBatchSize);
+      for (;;) {
+        const pending = await repository.listPendingCandidates(parent.externalId, batchSize);
+        if (!pending.length) break;
+        const oldest = new Date(pending[0].createdAt).getTime();
+        if (pending.length < batchSize && !finished && now.getTime() - oldest < 60000) break;
+        await repository.createBatch({ externalId: parent.externalId, candidates: pending, now });
+        if (pending.length < batchSize) break;
+      }
     }
   }
 

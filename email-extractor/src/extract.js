@@ -9,6 +9,7 @@ const {
   extractEmailMatches
 } = require('./normalize');
 const { scoreLink } = require('./discovery');
+const { truncateUnicode } = require('./unicode');
 
 function cleanText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim();
@@ -63,7 +64,7 @@ function extractPage(html, pageUrl, options = {}) {
       const reason = `invalid_${normalized.reason || 'syntax'}`;
       filtered.byReason[reason] = (filtered.byReason[reason] || 0) + 1;
       if (!filtered.samples[reason]) filtered.samples[reason] = [];
-      if (filtered.samples[reason].length < 5) filtered.samples[reason].push(raw.slice(0, 200));
+      if (filtered.samples[reason].length < 5) filtered.samples[reason].push(truncateUnicode(raw, 200));
       return;
     }
     const classified = classifyEmail(normalized.normalized);
@@ -72,14 +73,14 @@ function extractPage(html, pageUrl, options = {}) {
       const reason = classified.reason;
       filtered.byReason[reason] = (filtered.byReason[reason] || 0) + 1;
       if (!filtered.samples[reason]) filtered.samples[reason] = [];
-      if (filtered.samples[reason].length < 5) filtered.samples[reason].push(raw.slice(0, 200));
+      if (filtered.samples[reason].length < 5) filtered.samples[reason].push(truncateUnicode(raw, 200));
       return;
     }
     const key = `${method}|${normalized.normalized}`;
     if (!occurrences.has(key)) {
       occurrences.set(key, {
         normalizedEmail: normalized.normalized,
-        originalValue: raw.slice(0, 320),
+        originalValue: truncateUnicode(raw, 320),
         extractionMethod: method,
         context: {
           ...context,
@@ -106,7 +107,7 @@ function extractPage(html, pageUrl, options = {}) {
       // Keep raw address part.
     }
     for (const recipient of decoded.split(',')) {
-      addEmail(recipient, 'mailto', { href: href.slice(0, 320), tag: element.tagName });
+      addEmail(recipient, 'mailto', { href: truncateUnicode(href, 320), tag: element.tagName });
     }
   });
 
@@ -167,11 +168,11 @@ function extractPage(html, pageUrl, options = {}) {
     if (!urlInfo) return;
     if (!pageInfo || !isSameSite(urlInfo, pageInfo)) return;
     if (urlInfo.url === pageInfo.url) return;
-    const anchorText = cleanText([
+    const anchorText = truncateUnicode(cleanText([
       $(element).text(),
       $(element).attr('title'),
       $(element).attr('aria-label')
-    ].filter(Boolean).join(' ')).slice(0, 300);
+    ].filter(Boolean).join(' ')), 300);
     const navFooter = $(element).closest('nav, header, footer').length > 0;
     const scored = scoreLink({
       urlInfo,
@@ -210,9 +211,9 @@ function extractPage(html, pageUrl, options = {}) {
   const headings = [];
   $('h1, h2, h3').each((_index, element) => {
     const text = cleanText($(element).text());
-    if (text && !headings.includes(text) && headings.length < 12) headings.push(text.slice(0, 300));
+    if (text && !headings.includes(text) && headings.length < 12) headings.push(truncateUnicode(text, 300));
   });
-  const language = ($('html').attr('lang') || '').trim().slice(0, 32) || null;
+  const language = truncateUnicode(($('html').attr('lang') || '').trim(), 32) || null;
   $('script, style, noscript, template, svg').remove();
   $('br').replaceWith(' ');
   $('p, div, li, ul, ol, tr, td, th, table, h1, h2, h3, h4, h5, h6, section, article, header, footer, nav, address, blockquote')
@@ -222,7 +223,7 @@ function extractPage(html, pageUrl, options = {}) {
   const visibleText = cleanText($('body').text() || $.root().text());
   const method = rendered ? 'rendered_dom' : 'visible_text';
   for (const match of extractEmailMatches(visibleText)) {
-    addEmail(match, method, { snippet: snippetAround(visibleText, match).slice(0, 240) });
+    addEmail(match, method, { snippet: truncateUnicode(snippetAround(visibleText, match), 240) });
   }
 
   const obfuscatedPatterns = [
@@ -238,7 +239,7 @@ function extractPage(html, pageUrl, options = {}) {
         .replace(/\s+dot\s+/gi, '.')
         .replace(/\s+/g, '');
       const candidate = `${match[1]}@${domain}`;
-      addEmail(candidate, 'text_representation', { snippet: match[0].slice(0, 200) });
+      addEmail(candidate, 'text_representation', { snippet: truncateUnicode(match[0], 200) });
     }
   }
 
@@ -249,7 +250,7 @@ function extractPage(html, pageUrl, options = {}) {
       title,
       description,
       headings,
-      textExcerpt: visibleText.slice(0, maxTextExcerptChars),
+      textExcerpt: truncateUnicode(visibleText, maxTextExcerptChars),
       language,
       rendered: Boolean(rendered),
       visibleTextLength: visibleText.length

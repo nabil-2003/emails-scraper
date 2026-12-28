@@ -62,6 +62,7 @@ async function completeCityCopilot(service, clock, clientState, ids, keyword = '
   });
   for (let attempt = 0; attempt < 12; attempt += 1) {
     await service.tick({ now: now(clock), reason: 'test' });
+    await service.enrich({ now: now(clock) });
     completeRunningJobs(clientState);
     const detail = await service.getCopilotDetail(registered.copilotId);
     if (detail.status === 'completed') return registered.copilotId;
@@ -80,6 +81,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
 
   // Tick 1: geographic resolution completes and the M03 plan is requested.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   let detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'running');
   assert.equal(detail.stages.find((stage) => stage.stage === 'geographic').status, 'completed');
@@ -89,6 +91,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
 
   // Tick 2: the plan completes and the M05 city coverage session is created.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.stages.find((stage) => stage.stage === 'search_plan').status, 'completed');
   assert.equal(detail.stages.find((stage) => stage.stage === 'coverage').status, 'running');
@@ -98,6 +101,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
   // Tick 3: coverage converges and M06 starts. Existing canonical members
   // already allowed business-scoped M07 enrichment on tick 2.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.stages.find((stage) => stage.stage === 'coverage').status, 'completed');
   assert.equal(detail.stages.find((stage) => stage.stage === 'deduplication').status, 'running');
@@ -118,6 +122,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
   // remains active; membership refresh must not submit a duplicate job.
   clientState.dedupJobs.get(firstDedupJobId).status = 'completed';
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.counts.businesses, 2);
   // Qualified results refresh while the first M07 job is still running.
@@ -136,6 +141,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
   const extractionJobId = [...clientState.extractionJobs.keys()][0];
   clientState.extractionJobs.get(extractionJobId).status = 'completed';
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.counts.leadMembers, 1);
   assert.equal(detail.stages.find((stage) => stage.stage === 'deduplication').status, 'completed');
@@ -144,6 +150,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
 
   // Tick 6: the second verified member requires its own extraction job.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'running');
   assert.equal(clientState.extractionJobs.size, 2);
@@ -156,6 +163,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
 
   // Tick 7 persists the second result and completes all accounted members.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'completed');
   assert.equal(detail.completionType, 'natural');
@@ -185,6 +193,7 @@ test('country pipeline schedules M06/M07 progressively while M04 country executi
 
   // Tick 1: M01 country discovery finishes and M03 plan creation starts.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   let detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.stages.find((stage) => stage.stage === 'geographic').status, 'completed');
   assert.equal(detail.stages.find((stage) => stage.stage === 'search_plan').status, 'running');
@@ -192,6 +201,7 @@ test('country pipeline schedules M06/M07 progressively while M04 country executi
 
   // Tick 2: M03 completes and M04 is started directly through the Maps Worker.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.stages.find((stage) => stage.stage === 'search_plan').status, 'completed');
   assert.equal(detail.stages.find((stage) => stage.stage === 'coverage').status, 'running');
@@ -202,6 +212,7 @@ test('country pipeline schedules M06/M07 progressively while M04 country executi
 
   // Tick 3: M04 execution is still active, but observed input triggers M06 wave 1.
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   const coverage = detail.stages.find((stage) => stage.stage === 'coverage');
   assert.equal(coverage.status, 'running');
@@ -216,6 +227,7 @@ test('country pipeline schedules M06/M07 progressively while M04 country executi
   const dedupJobId = [...clientState.dedupJobs.keys()][0];
   clientState.dedupJobs.get(dedupJobId).status = 'completed';
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.stages.find((stage) => stage.stage === 'coverage').status, 'running');
   assert.equal(detail.stages.find((stage) => stage.stage === 'deduplication').status, 'running');
@@ -240,8 +252,11 @@ test('retryable stage failures use persisted exponential backoff and fail only a
   });
 
   await service.tick({ now: now(clock), reason: 'test' }); // geo + plan create
+  await service.enrich({ now: now(clock) });
   await service.tick({ now: now(clock), reason: 'test' }); // plan done + coverage create
+  await service.enrich({ now: now(clock) });
   await service.tick({ now: now(clock), reason: 'test' }); // coverage failed -> retry 1
+  await service.enrich({ now: now(clock) });
 
   let detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'retrying');
@@ -262,6 +277,7 @@ test('retryable stage failures use persisted exponential backoff and fail only a
   // Just before backoff expiry the retrying Copilot is not eligible.
   clock.advance(999);
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'retrying');
   assert.equal(detail.activeLease, null);
@@ -271,6 +287,7 @@ test('retryable stage failures use persisted exponential backoff and fail only a
   clock.advance(1);
   assert.equal(clock.now().getTime(), retryAt);
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'running');
   assert.ok(detail.activeLease);
@@ -281,6 +298,7 @@ test('retryable stage failures use persisted exponential backoff and fail only a
   // The next failure exhausts the configured attempts and fails the Copilot.
   clientState.coverage.status = 'failed';
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'failed');
   assert.equal(detail.completionReason, 'stage_failed');
@@ -309,6 +327,7 @@ test('blocked geographic resolution records a blocking condition and blocks the 
   });
 
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.enrich({ now: now(clock) });
   const detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'blocked');
   assert.equal(detail.activeLease, null);

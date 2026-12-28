@@ -41,7 +41,7 @@ flowchart LR
 |---|---|---:|---|---|
 | M01 Geographic Discovery | root `src/`, `db/migrations/` | 3001 | GeoNames country/city data, validation, deduplication, published geography | geography tables |
 | M03 Search Planner | `search-planner/` | 3003 | Plans keyword/location jobs, imports M01 places, leases jobs | `search_planner` |
-| M04 Maps Worker | `maps-worker/` | 3004 | Executes Maps collection work and stores observations | `maps_worker` |
+| M04 Maps Worker | `maps-worker/` | 3004 | Executes Maps collection and asynchronous detail enrichment | `maps_worker` |
 | M05 Coverage Engine | `coverage-engine/` | 3005 | Coverage planning and session status | `coverage_engine` |
 | M06 Deduplication | `deduplication/` | 3006 | Match/merge observations into canonical businesses and websites | `deduplication` |
 | M07 Email Extractor | `email-extractor/` | 3007 | Crawl M06 websites, extract/validate/rank emails, associate with businesses | `email_extractor` |
@@ -119,4 +119,6 @@ Useful docs:
 
 Read `docs/m08-performance-handoff.md` before broad exploration. It records batching, independent discovery resource release, exact changed files, recovery compatibility, and unexecuted validation status. Follow source links there for targeted checks.
 
-For continuous M07 website workers and progressive DNS/quality updates, read `docs/m07-worker-performance.md` first. Runtime validation remains pending.
+For continuous M07 website workers and progressive DNS/quality updates, read `docs/m07-worker-performance.md` first. That document now also records the fair website scheduler and social-profile scope. Runtime validation remains pending. No migration is required for that scheduler.
+
+For M04 discovery versus asynchronous detail enrichment, read `docs/m04-detail-enrichment.md`. Migration `003_detail_enrichment.sql` is required and was not applied. M08 does not yet wait for that queue.

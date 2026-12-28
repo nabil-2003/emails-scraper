@@ -11,6 +11,77 @@ class MapsWorkerRepository {
     this.pool = pool;
   }
 
+  async planHasSchedulerLease(planId) {
+    const ownership = await this.pool.query(`SELECT
+      to_regclass('copilot_scheduler.scheduling_leases') IS NOT NULL AS leases,
+      to_regclass('copilot_scheduler.copilot_pipeline_stages') IS NOT NULL AS stages,
+      to_regclass('coverage_engine.zones') IS NOT NULL AS zones`);
+    const { leases, stages, zones } = ownership.rows[0];
+    if (!leases && !stages) {
+      const plan = await this.pool.query(
+        'SELECT EXISTS (SELECT 1 FROM search_planner.search_plans WHERE plan_id = $1) AS standalone',
+        [planId]
+      );
+      return plan.rows[0].standalone;
+    }
+    if (!leases || !stages || !zones) {
+      throw new Error('Scheduler ownership schema is incomplete');
+    }
+    const result = await this.pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM copilot_scheduler.scheduling_leases l
+         WHERE l.state IN ('active', 'releasing')
+       ) AS reserved,
+       EXISTS (
+         SELECT 1 FROM copilot_scheduler.scheduling_leases l
+         JOIN copilot_scheduler.copilot_pipeline_stages s ON s.copilot_id = l.copilot_id
+         WHERE l.state = 'active' AND l.lease_expires_at > NOW()
+           AND ((s.stage = 'search_plan' AND s.external_id = $1)
+             OR (s.stage = 'coverage' AND EXISTS (
+               SELECT 1 FROM coverage_engine.zones z
+               WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1)))
+       ) AS authorized,
+       EXISTS (
+         SELECT 1 FROM copilot_scheduler.copilot_pipeline_stages s
+         WHERE (s.stage = 'search_plan' AND s.external_id = $1)
+           OR (s.stage = 'coverage' AND EXISTS (
+             SELECT 1 FROM coverage_engine.zones z
+             WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1))
+       ) AS scheduled,
+       EXISTS (SELECT 1 FROM search_planner.search_plans WHERE plan_id = $1::uuid) AS known_plan`,
+      [planId]
+    );
+    const { reserved, authorized, scheduled, known_plan } = result.rows[0];
+    return authorized || (known_plan && !reserved && !scheduled);
+  }
+
+  async saveAuthorizedWorkerState(state) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const ownership = await client.query(`SELECT
+        to_regclass('copilot_scheduler.scheduling_leases') IS NOT NULL AS leases,
+        to_regclass('copilot_scheduler.copilot_pipeline_stages') IS NOT NULL AS stages`);
+      if (ownership.rows[0].leases) {
+        await client.query(`SELECT lease_id FROM copilot_scheduler.scheduling_leases
+          WHERE state IN ('active', 'releasing') FOR SHARE`);
+      }
+      const scoped = new MapsWorkerRepository(client);
+      if (!await scoped.planHasSchedulerLease(state.planId)) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const saved = await scoped.saveWorkerState(state);
+      await client.query('COMMIT');
+      return saved;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async ping() {
     await this.pool.query('SELECT 1');
   }
@@ -163,7 +234,7 @@ class MapsWorkerRepository {
            ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
             $15, $16::jsonb)
          ON CONFLICT (execution_id, listing_id) DO NOTHING
-         RETURNING 1`,
+         RETURNING business_id`,
         [
           randomUUID(),
           executionId,
@@ -184,8 +255,9 @@ class MapsWorkerRepository {
         ]
       );
 
+      let enriched = null;
       if (!inserted.rowCount) {
-        const enriched = await client.query(
+        enriched = await client.query(
           `UPDATE ${SCHEMA}.businesses SET
              place_id = COALESCE(place_id, $3::text),
              google_maps_url = COALESCE(google_maps_url, $4::text),
@@ -199,7 +271,7 @@ class MapsWorkerRepository {
              extracted_at = GREATEST(extracted_at, $12::timestamptz),
              raw_details = COALESCE(raw_details, '{}'::jsonb) || $13::jsonb
            WHERE execution_id = $1 AND listing_id = $2
-           RETURNING 1`,
+           RETURNING business_id`,
           [
             executionId,
             business.listingId,
@@ -234,6 +306,7 @@ class MapsWorkerRepository {
       await client.query('COMMIT');
       return {
         inserted: inserted.rowCount === 1,
+        businessId: (inserted.rows[0] || enriched?.rows[0])?.business_id || null,
         businessesDiscovered: Number(counts.rows[0].businesses_discovered),
         duplicateListings: Number(counts.rows[0].duplicate_listings)
       };
@@ -263,6 +336,270 @@ class MapsWorkerRepository {
       [executionId]
     );
     return Number(result.rows[0]?.scroll_iterations || 0);
+  }
+
+  async observeBusinessForDetail({ business, businessId, executionId, searchJobId, planId }) {
+    const { detailIdentity } = require('./detail-extract');
+    if (!businessId || !business?.googleMapsUrl) return { enqueued: false, reason: 'missing_target' };
+    const identity = detailIdentity(business);
+    const hasWebsite = Boolean(business.website);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = await client.query(
+        `SELECT * FROM ${SCHEMA}.detail_tasks WHERE identity_key = $1 FOR UPDATE`,
+        [identity.identityKey]
+      );
+      let task = existing.rows[0];
+      let cacheHit = false;
+      if (!task) {
+        if (hasWebsite) {
+          await client.query('COMMIT');
+          return { enqueued: false, reason: 'website_present', identityKey: identity.identityKey };
+        }
+        const inserted = await client.query(
+          `INSERT INTO ${SCHEMA}.detail_tasks
+             (task_id, identity_key, place_id, place_id_reliable, company_name, google_maps_url,
+              status, max_attempts)
+           VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)
+           ON CONFLICT (identity_key) DO NOTHING
+           RETURNING *`,
+          [
+            randomUUID(), identity.identityKey, identity.placeId, identity.placeIdReliable,
+            business.companyName, business.googleMapsUrl, business.maxAttempts || 3
+          ]
+        );
+        task = inserted.rows[0];
+      } else if (hasWebsite && ['pending', 'retry_pending', 'running'].includes(task.status)) {
+        await client.query(
+          `UPDATE ${SCHEMA}.detail_tasks SET
+             status = 'website_found', website = COALESCE(website, $2),
+             phone_number = COALESCE(phone_number, $3), address = COALESCE(address, $4),
+             business_category = COALESCE(business_category, $5),
+             finished_at = NOW(), lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+           WHERE task_id = $1`,
+          [task.task_id, business.website, business.phoneNumber, business.address, business.businessCategory]
+        );
+        task.status = 'website_found';
+        task.website = task.website || business.website;
+        task.phone_number = task.phone_number || business.phoneNumber;
+        task.address = task.address || business.address;
+        task.business_category = task.business_category || business.businessCategory;
+        cacheHit = true;
+      } else if (['website_found', 'website_absent'].includes(task.status)) {
+        cacheHit = true;
+      }
+      if (!task) {
+        await client.query('COMMIT');
+        return { enqueued: false, reason: 'conflict', identityKey: identity.identityKey };
+      }
+      await client.query(
+        `INSERT INTO ${SCHEMA}.detail_task_members
+           (task_id, business_id, execution_id, search_job_id, plan_id, cache_hit)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (task_id, business_id) DO UPDATE SET cache_hit = EXCLUDED.cache_hit`,
+        [task.task_id, businessId, executionId, searchJobId, planId, cacheHit]
+      );
+      if (cacheHit) await this.applyDetailToBusiness(client, businessId, task, { cacheHit: true });
+      await client.query('COMMIT');
+      return {
+        enqueued: task.status === 'pending' || task.status === 'retry_pending' || task.status === 'running',
+        cacheHit,
+        taskId: task.task_id,
+        status: task.status,
+        identityKey: identity.identityKey
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async applyDetailToBusiness(client, businessId, task, { cacheHit = false } = {}) {
+    await client.query(
+      `UPDATE ${SCHEMA}.businesses SET
+         website = COALESCE(NULLIF(website, ''), $2),
+         phone_number = COALESCE(NULLIF(phone_number, ''), $3),
+         address = COALESCE(NULLIF(address, ''), $4),
+         business_category = COALESCE(NULLIF(business_category, ''), $5),
+         raw_details = COALESCE(raw_details, '{}'::jsonb) || $6::jsonb
+       WHERE business_id = $1`,
+      [
+        businessId,
+        task.website || null,
+        task.phone_number || null,
+        task.address || null,
+        task.business_category || null,
+        JSON.stringify({ detailEnrichment: { taskId: task.task_id, status: task.status, cacheHit } })
+      ]
+    );
+  }
+
+  async claimDetailTasks(workerId, limit, leaseSeconds) {
+    const result = await this.pool.query(
+      `WITH candidates AS (
+         SELECT task_id FROM ${SCHEMA}.detail_tasks
+         WHERE status IN ('pending', 'retry_pending') AND next_attempt_at <= NOW()
+         ORDER BY next_attempt_at ASC, created_at ASC, task_id ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT $3
+       )
+       UPDATE ${SCHEMA}.detail_tasks t SET
+         status = 'running',
+         lease_owner = $1,
+         lease_expires_at = NOW() + ($2::int * INTERVAL '1 second'),
+         lease_generation = t.lease_generation + 1,
+         started_at = COALESCE(t.started_at, NOW()),
+         updated_at = NOW()
+       FROM candidates c
+       WHERE t.task_id = c.task_id
+       RETURNING t.*`,
+      [workerId, leaseSeconds, limit]
+    );
+    return result.rows;
+  }
+
+  async completeDetailTask(taskId, patch) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updated = await client.query(
+        `UPDATE ${SCHEMA}.detail_tasks SET
+           status = $2,
+           attempts = $3,
+           failure_reason = $4,
+           next_attempt_at = COALESCE($5::timestamptz, next_attempt_at),
+           website = COALESCE(website, $6),
+           phone_number = COALESCE(phone_number, $7),
+           address = COALESCE(address, $8),
+           business_category = COALESCE(business_category, $9),
+           latency_ms = COALESCE($10, latency_ms),
+           navigation_failures = navigation_failures + $11,
+           result = result || $12::jsonb,
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           finished_at = CASE WHEN $2 IN ('website_found', 'website_absent', 'blocked', 'failed') THEN NOW() ELSE finished_at END,
+           updated_at = NOW()
+         WHERE task_id = $1 AND status = 'running' AND lease_owner = $13 AND lease_generation = $14
+         RETURNING *`,
+        [
+          taskId, patch.status, patch.attempts, patch.failureReason, patch.nextAttemptAt,
+          patch.website, patch.phoneNumber, patch.address, patch.businessCategory,
+          patch.latencyMs, patch.navigationFailure ? 1 : 0, JSON.stringify(patch.result || {}),
+          patch.workerId, patch.leaseGeneration
+        ]
+      );
+      const task = updated.rows[0];
+      if (task && ['website_found', 'website_absent'].includes(task.status)) {
+        const members = await client.query(
+          `SELECT business_id FROM ${SCHEMA}.detail_task_members WHERE task_id = $1`,
+          [taskId]
+        );
+        for (const member of members.rows) {
+          await this.applyDetailToBusiness(client, member.business_id, task, { cacheHit: false });
+        }
+      }
+      await client.query('COMMIT');
+      return task || null;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async releaseDetailTask(taskId, { workerId, leaseGeneration }) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.detail_tasks SET
+         status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+       WHERE task_id = $1 AND status = 'running' AND lease_owner = $2 AND lease_generation = $3`,
+      [taskId, workerId, leaseGeneration]
+    );
+    return result.rowCount > 0;
+  }
+
+  async releaseDetailLeases(workerId) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.detail_tasks SET
+         status = CASE WHEN attempts > 0 THEN 'retry_pending' ELSE 'pending' END,
+         lease_owner = NULL, lease_expires_at = NULL,
+         lease_generation = lease_generation + 1, updated_at = NOW()
+       WHERE status = 'running' AND lease_owner = $1`,
+      [workerId]
+    );
+    return result.rowCount;
+  }
+
+  async recoverDetailLeases({ workerId, force = false } = {}) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.detail_tasks SET
+         status = CASE WHEN attempts > 0 THEN 'retry_pending' ELSE 'pending' END,
+         lease_owner = NULL, lease_expires_at = NULL,
+         lease_generation = lease_generation + 1, next_attempt_at = NOW(), updated_at = NOW()
+       WHERE status = 'running' AND (
+         lease_expires_at IS NULL OR lease_expires_at < NOW()
+         OR ($2::boolean AND lease_owner = $1)
+       )`,
+      [workerId, force]
+    );
+    return result.rowCount;
+  }
+
+  async listBusinessesMissingWebsite({ planId = null, executionId = null, searchJobId = null }) {
+    const result = await this.pool.query(
+      `SELECT b.*, e.plan_id
+       FROM ${SCHEMA}.businesses b
+       JOIN ${SCHEMA}.executions e ON e.execution_id = b.execution_id
+       WHERE (b.website IS NULL OR b.website = '')
+         AND ($1::uuid IS NULL OR e.plan_id = $1)
+         AND ($2::uuid IS NULL OR b.execution_id = $2)
+         AND ($3::uuid IS NULL OR b.search_job_id = $3)
+       ORDER BY b.created_at, b.business_id`,
+      [planId, executionId, searchJobId]
+    );
+    return result.rows.map((row) => ({ ...businessToJson(row), planId: row.plan_id }));
+  }
+
+  async getDetailMetrics({ planId = null, searchJobId = null, executionId = null } = {}) {
+    const result = await this.pool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE t.status = 'pending')::int AS pending,
+         COUNT(*) FILTER (WHERE t.status = 'running')::int AS running,
+         COUNT(*) FILTER (WHERE t.status IN ('website_found', 'website_absent'))::int AS completed,
+         COUNT(*) FILTER (WHERE t.status = 'retry_pending')::int AS retrying,
+         COUNT(*) FILTER (WHERE t.status = 'blocked')::int AS blocked,
+         COUNT(*) FILTER (WHERE t.status = 'failed')::int AS failed,
+         COUNT(*) FILTER (WHERE t.status = 'website_found')::int AS websites_recovered,
+         COUNT(*) FILTER (WHERE t.phone_number IS NOT NULL)::int AS phones_recovered,
+         COUNT(*) FILTER (WHERE t.address IS NOT NULL)::int AS addresses_recovered,
+         COUNT(*) FILTER (WHERE m.cache_hit)::int AS cache_hits,
+         COALESCE(SUM(t.navigation_failures), 0)::int AS navigation_failures,
+         AVG(t.latency_ms) FILTER (WHERE t.latency_ms IS NOT NULL) AS avg_latency_ms
+       FROM ${SCHEMA}.detail_tasks t
+       LEFT JOIN ${SCHEMA}.detail_task_members m ON m.task_id = t.task_id
+       WHERE ($1::uuid IS NULL OR m.plan_id = $1)
+         AND ($2::uuid IS NULL OR m.search_job_id = $2)
+         AND ($3::uuid IS NULL OR m.execution_id = $3)`,
+      [planId, searchJobId, executionId]
+    );
+    const row = result.rows[0] || {};
+    return {
+      pending: row.pending || 0,
+      running: row.running || 0,
+      completed: row.completed || 0,
+      retrying: row.retrying || 0,
+      blocked: row.blocked || 0,
+      failed: row.failed || 0,
+      websitesRecovered: row.websites_recovered || 0,
+      phonesRecovered: row.phones_recovered || 0,
+      addressesRecovered: row.addresses_recovered || 0,
+      cacheHits: row.cache_hits || 0,
+      navigationFailures: Number(row.navigation_failures || 0),
+      averageLatencyMs: row.avg_latency_ms === null || row.avg_latency_ms === undefined ? null : Number(row.avg_latency_ms)
+    };
   }
 
   async getExecution(executionId) {

@@ -14,7 +14,8 @@ function emptyMetrics() {
       created: 0,
       exact_place_id_match: 0,
       cross_identifier_merge: 0,
-      ambiguous_match: 0
+      ambiguous_match: 0,
+      observation_enriched: 0
     },
     merges: 0,
     ambiguousCandidates: 0,

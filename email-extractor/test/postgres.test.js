@@ -947,6 +947,46 @@ test('M07 service integration against PostgreSQL and deterministic HTTP fixtures
       }
     });
 
+    await t.test('a queued job runs while twenty older jobs have deferred websites', async () => {
+      const admission = createService(pool, config);
+      const older = [];
+      try {
+        for (let index = 0; index < 20; index += 1) {
+          const businessId = await fixture.addBusiness(`Deferred Clinic ${index}`);
+          const websiteId = await fixture.addWebsite(`${base}/crash?deferred=${index}`, `deferred-${index}.ma`, [businessId]);
+          const { job } = await admission.service.createJob({ mode: 'backfill', filters: { websiteId } });
+          fixture.jobIds.push(job.job_id);
+          older.push(job.job_id);
+          await pool.query(
+            `UPDATE email_extractor.website_tasks SET status = 'deferred',
+               next_attempt_at = NOW() + INTERVAL '1 minute' WHERE job_id = $1`,
+            [job.job_id]
+          );
+        }
+        const businessId = await fixture.addBusiness('Newly Admitted Clinic');
+        const websiteId = await fixture.addWebsite(`${base}/crash?newer=1`, 'newer-job.ma', [businessId]);
+        const { job: newer } = await admission.service.createJob({ mode: 'backfill', filters: { websiteId } });
+        fixture.jobIds.push(newer.job_id);
+        await admission.service.start();
+        const finished = await waitForJobDone(admission.repository, newer.job_id, { timeoutMs: 10000 });
+        assert.equal(finished.status, 'completed', JSON.stringify(finished.error));
+        const oldStatuses = await pool.query(
+          `SELECT status FROM email_extractor.jobs WHERE job_id = ANY($1::uuid[])`, [older]
+        );
+        assert.equal(oldStatuses.rows.length, 20);
+        assert.ok(oldStatuses.rows.every(row => row.status === 'running'));
+        const newTasks = await pool.query(
+          `SELECT status, lease_owner, checkpoint FROM email_extractor.website_tasks WHERE job_id = $1`,
+          [newer.job_id]
+        );
+        assert.equal(newTasks.rows[0].status, 'completed');
+        assert.equal(newTasks.rows[0].lease_owner, null);
+        assert.ok(newTasks.rows[0].checkpoint.finishedAt);
+      } finally {
+        await admission.service.stop();
+      }
+    });
+
     await t.test('restart recovers persisted running tasks and preserves registries', async () => {
       await service.stop();
       const crashBusinessId = await fixture.addBusiness('Crash Clinic');

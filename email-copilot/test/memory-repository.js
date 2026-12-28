@@ -134,7 +134,7 @@ function createMemoryRepository() {
         payload: copy(record.payload),
         status: 'pending',
         batchId: null,
-        createdAt: new Date().toISOString()
+        createdAt: new Date(record.now || Date.now()).toISOString()
       };
       state.candidates.set(candidate.candidateId, candidate);
       return { inserted: true, candidate: copy(candidate) };
@@ -142,6 +142,7 @@ function createMemoryRepository() {
     async listPendingCandidates(externalId, limit = 100) {
       return [...state.candidates.values()]
         .filter((item) => item.externalId === externalId && item.status === 'pending')
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.candidateId.localeCompare(b.candidateId))
         .slice(0, limit)
         .map(copy);
     },

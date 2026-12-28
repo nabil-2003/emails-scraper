@@ -360,6 +360,7 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       const lease = state.leases.get(leaseId);
       if (!lease || lease.ownerId !== ownerId || !['active', 'releasing'].includes(lease.state)) return null;
       const at = nowDate(now);
+      if (new Date(lease.leaseExpiresAt).getTime() <= at.getTime()) return null;
       lease.leaseExpiresAt = new Date(at.getTime() + leaseMs);
       lease.renewedAt = at;
       lease.updatedAt = at;
@@ -447,6 +448,28 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       return { acquired: true, leader: clone(state.leader) };
     },
 
+    async renewHeartbeat({ name = 'copilot-scheduler', ownerId, token, leaderLeaseMs, leaseMs, now }) {
+      const at = nowDate(now);
+      const leader = state.leader;
+      if (!leader || leader.name !== name || leader.ownerId !== ownerId ||
+          leader.leaseToken !== token || new Date(leader.expiresAt).getTime() <= at.getTime()) {
+        return { leadershipRenewed: false, leader: null, renewedLeases: [] };
+      }
+      leader.expiresAt = new Date(at.getTime() + leaderLeaseMs);
+      leader.updatedAt = at;
+      const renewedLeases = [];
+      for (const lease of state.leases.values()) {
+        if (lease.ownerId !== ownerId) continue;
+        if (!['active', 'releasing'].includes(lease.state)) continue;
+        if (new Date(lease.leaseExpiresAt).getTime() <= at.getTime()) continue;
+        lease.leaseExpiresAt = new Date(at.getTime() + leaseMs);
+        lease.renewedAt = at;
+        lease.updatedAt = at;
+        renewedLeases.push(clone(lease));
+      }
+      return { leadershipRenewed: true, leader: clone(leader), renewedLeases };
+    },
+
     async getLeadership(name = 'copilot-scheduler') {
       return state.leader && state.leader.name === name ? clone(state.leader) : null;
     },
@@ -460,36 +483,41 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
     async recoverExpiredLeases(now) {
       const at = nowDate(now);
       const expired = enumerate(state.leases.values()).filter((lease) =>
-        ['active', 'releasing'].includes(lease.state) && lease.leaseExpiresAt.getTime() <= at.getTime()
+        lease.state === 'active' && lease.leaseExpiresAt.getTime() <= at.getTime()
       );
       const recovered = [];
       for (const lease of expired) {
-        lease.state = 'expired';
-        lease.releasedAt = at;
-        lease.releaseReason = 'lease_expired';
+        lease.state = 'releasing';
+        lease.pausingStartedAt = lease.pausingStartedAt || at;
+        lease.releaseReason = lease.releaseReason || 'lease_expired';
         lease.updatedAt = at;
         const copilot = state.copilots.get(lease.copilotId);
-        if (!copilot || ['completed', 'failed', 'cancelled'].includes(copilot.status)) continue;
-        let target = copilot.cancelRequested ? 'cancelled' : 'paused';
-        const enqueueFlag = target === 'paused' && !copilot.userPaused;
+        if (!copilot || ['completed', 'failed', 'cancelled'].includes(copilot.status)) {
+          recovered.push({
+            lease: clone(lease), copilot: copilot ? clone(copilot) : null,
+            target: copilot ? copilot.status : 'pausing', enqueue: false, quarantined: true
+          });
+          continue;
+        }
+        let reason = 'lease_expired';
+        if (copilot.cancelRequested) reason = 'cancel_requested_lease_expired';
+        else if (copilot.userPaused) reason = 'user_paused_lease_expired';
         const previous = copilot.status;
         Object.assign(copilot, {
-          status: target,
-          pauseReason: 'lease_expired',
-          finishedAt: target === 'cancelled' ? at : copilot.finishedAt,
+          status: 'pausing',
+          pauseReason: reason,
           updatedAt: at
         });
         removeQueue(lease.copilotId);
-        if (enqueueFlag) enqueue(lease.copilotId, at);
-        pushTransition(lease.copilotId, previous, target, 'lease_expired', { leaseId: lease.leaseId, recovered: true }, at);
-        pushEvent(lease.copilotId, 'copilot.lease_expired_recovered', { message: 'Expired scheduling lease recovered from persistent state', details: { leaseId: lease.leaseId, target, enqueue: enqueueFlag }, now: at });
+        pushTransition(lease.copilotId, previous, 'pausing', reason, { leaseId: lease.leaseId, recovered: true, quarantined: true }, at);
+        pushEvent(lease.copilotId, 'copilot.lease_expired_recovered', { message: 'Expired scheduling lease quarantined in releasing state pending Maps Worker reconciliation', details: { leaseId: lease.leaseId, target: 'pausing', enqueue: false, quarantined: true }, now: at });
         state.anomalies.push({
           anomalyId: state.nextAnomalyId++, copilotId: lease.copilotId, stage: null,
-          code: 'LEASE_EXPIRED', message: 'Scheduling lease expired and was recovered',
-          details: { leaseId: lease.leaseId, target }, createdAt: at, resolvedAt: null
+          code: 'LEASE_EXPIRED', message: 'Scheduling lease expired and was quarantined pending worker ownership reconciliation',
+          details: { leaseId: lease.leaseId, target: 'pausing', quarantined: true }, createdAt: at, resolvedAt: null
         });
-        pushOutbox({ eventType: 'copilot.recovered', routingKey: 'reconcile.run', aggregateId: lease.copilotId, copilotId: lease.copilotId, payload: { copilotId: lease.copilotId, reason: 'lease_expired' }, now: at });
-        recovered.push({ lease: clone(lease), copilot: clone(copilot), target, enqueue: enqueueFlag });
+        pushOutbox({ eventType: 'copilot.recovered', routingKey: 'reconcile.run', aggregateId: lease.copilotId, copilotId: lease.copilotId, payload: { copilotId: lease.copilotId, reason, quarantined: true }, now: at });
+        recovered.push({ lease: clone(lease), copilot: clone(copilot), target: 'pausing', enqueue: false, quarantined: true });
       }
       return recovered;
     },
@@ -944,6 +972,7 @@ function createFakeClients() {
     },
     mapsWorker: {
       health: async () => ({ status: 'ok' }),
+      detailMetrics: async () => ({ pending: 0, running: 0, retrying: 0, completed: 0, blocked: 0, failed: 0 }),
       status: async () => {
         record('mapsWorker.status', []);
         return clone(state.worker);

@@ -4,6 +4,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { normalizePageUrl, normalizeCity, normalizeCountryCode } = require('./normalize');
+const { WEBSITE_CLAIM_ORDER } = require('./website-workers');
+const { pgJson, pgText, sanitizeUnicode } = require('./unicode');
 
 const SCHEMA = 'email_extractor';
 
@@ -247,7 +249,7 @@ class EmailExtractorRepository {
       const result = await client.query(
         `INSERT INTO ${SCHEMA}.jobs (job_id, idempotency_key, mode, filters, batch_size)
          VALUES ($1, $2, 'backfill', $3::jsonb, 100) RETURNING *`,
-        [retryJobId, idempotencyKey, JSON.stringify({ dnsRetrySourceJobId: sourceJobId, refresh: true })]
+        [retryJobId, idempotencyKey, pgJson({ dnsRetrySourceJobId: sourceJobId, refresh: true })]
       );
       const failed = await client.query(
         `SELECT * FROM ${SCHEMA}.website_tasks
@@ -262,7 +264,7 @@ class EmailExtractorRepository {
             businesses, status, max_attempts, pages_discovered)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'pending',$9,1)`,
           [taskId, retryJobId, original.website_id, original.normalized_url, original.hostname,
-            original.registered_domain, original.is_social, JSON.stringify(original.businesses || []), maxAttempts]
+            original.registered_domain, original.is_social, pgJson(original.businesses || []), maxAttempts]
         );
         await client.query(
           `INSERT INTO ${SCHEMA}.page_tasks
@@ -274,7 +276,7 @@ class EmailExtractorRepository {
         );
       }
       await client.query(`UPDATE ${SCHEMA}.jobs SET metrics = $2::jsonb WHERE job_id = $1`,
-        [retryJobId, JSON.stringify({ websitesTotal: failed.rowCount, pagesDiscovered: failed.rowCount })]);
+        [retryJobId, pgJson({ websitesTotal: failed.rowCount, pagesDiscovered: failed.rowCount })]);
       await client.query('COMMIT');
       return { job: result.rows[0], created: true, websiteCount: failed.rowCount };
     } catch (error) {
@@ -294,7 +296,7 @@ class EmailExtractorRepository {
          VALUES ($1, $2, $3, $4::jsonb, $5, 'queued', '{}'::jsonb)
          ON CONFLICT (idempotency_key) DO NOTHING
          RETURNING *`,
-        [jobId, idempotencyKey || null, mode, JSON.stringify(filters || {}), batchSize]
+        [jobId, idempotencyKey || null, mode, pgJson(filters || {}), batchSize]
       );
       if (!inserted.rows[0]) {
         if (idempotencyKey) {
@@ -324,7 +326,7 @@ class EmailExtractorRepository {
           [
             taskId, jobId, website.website_id, normalized.url || website.normalized_url,
             website.hostname, website.registered_domain, website.is_social,
-            JSON.stringify(website.businesses || []), maxAttempts
+            pgJson(website.businesses || []), maxAttempts
           ]
         );
         await client.query(
@@ -356,7 +358,7 @@ class EmailExtractorRepository {
       const updated = await client.query(
         `UPDATE ${SCHEMA}.jobs SET metrics = $2::jsonb, updated_at = NOW()
          WHERE job_id = $1 RETURNING *`,
-        [jobId, JSON.stringify(initialMetrics)]
+        [jobId, pgJson(initialMetrics)]
       );
       await client.query('COMMIT');
       return { job: updated.rows[0], created: true, websiteCount: websites.rows.length };
@@ -473,7 +475,7 @@ class EmailExtractorRepository {
        WHERE job_id = $1 RETURNING *`,
       [
         jobId, status,
-        Object.hasOwn(patch, 'error'), patch.error ? JSON.stringify(patch.error) : null,
+        Object.hasOwn(patch, 'error'), patch.error ? pgJson(patch.error) : null,
         Boolean(patch.setStarted), Boolean(patch.setFinished)
       ]
     );
@@ -497,13 +499,13 @@ class EmailExtractorRepository {
       await client.query(
         `UPDATE ${SCHEMA}.jobs SET checkpoint = $2::jsonb, metrics = $3::jsonb, updated_at = NOW()
          WHERE job_id = $1`,
-        [jobId, JSON.stringify(checkpoint || {}), JSON.stringify(metrics || {})]
+        [jobId, pgJson(checkpoint || {}), pgJson(metrics || {})]
       );
       await client.query(
         `INSERT INTO ${SCHEMA}.job_checkpoints (job_id, checkpoint_key, cursor, updated_at)
          VALUES ($1, 'website_tasks', $2::jsonb, NOW())
          ON CONFLICT (job_id, checkpoint_key) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = NOW()`,
-        [jobId, JSON.stringify(checkpoint || {})]
+        [jobId, pgJson(checkpoint || {})]
       );
       await client.query('COMMIT');
     } catch (error) {
@@ -522,14 +524,14 @@ class EmailExtractorRepository {
         `UPDATE ${SCHEMA}.jobs SET status = 'completed', checkpoint = $2::jsonb, metrics = $3::jsonb,
            finished_at = NOW(), updated_at = NOW()
          WHERE job_id = $1 AND status IN ('queued', 'running') RETURNING *`,
-        [jobId, JSON.stringify(checkpoint || {}), JSON.stringify(metrics || {})]
+        [jobId, pgJson(checkpoint || {}), pgJson(metrics || {})]
       );
       if (updated.rowCount) {
         await client.query(
           `INSERT INTO ${SCHEMA}.job_checkpoints (job_id, checkpoint_key, cursor, updated_at)
            VALUES ($1, 'website_tasks', $2::jsonb, NOW())
            ON CONFLICT (job_id, checkpoint_key) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = NOW()`,
-          [jobId, JSON.stringify(checkpoint || {})]
+          [jobId, pgJson(checkpoint || {})]
         );
       }
       await client.query('COMMIT');
@@ -588,7 +590,7 @@ class EmailExtractorRepository {
          WHERE job_id = $1
            AND ((status = 'pending' AND next_attempt_at <= NOW())
                 OR (status = 'deferred' AND next_attempt_at <= NOW()))
-         ORDER BY is_social ASC, normalized_url ASC, task_id ASC
+         ORDER BY ${WEBSITE_CLAIM_ORDER}
          FOR UPDATE SKIP LOCKED
          LIMIT $2
        )
@@ -606,6 +608,46 @@ class EmailExtractorRepository {
       [jobId, limit, workerId, leaseSeconds]
     );
     return result.rows;
+  }
+
+  async countEligibleWebsiteTasks(jobId, exceptTaskId = null) {
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS count
+       FROM ${SCHEMA}.website_tasks
+       WHERE job_id = $1
+         AND ($2::uuid IS NULL OR task_id <> $2)
+         AND status IN ('pending', 'deferred')
+         AND next_attempt_at <= NOW()`,
+      [jobId, exceptTaskId]
+    );
+    return result.rows[0].count;
+  }
+
+  async listOpenPageTasks(websiteTaskId) {
+    const result = await this.pool.query(
+      `SELECT page_task_id, normalized_url, page_kind, status
+       FROM ${SCHEMA}.page_tasks
+       WHERE website_task_id = $1 AND status IN ('pending', 'deferred')`,
+      [websiteTaskId]
+    );
+    return result.rows;
+  }
+
+  async skipPageTasks(pageTaskIds, failureReason) {
+    if (!pageTaskIds.length) return 0;
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.page_tasks SET
+         status = 'skipped',
+         failure_reason = $2,
+         lease_owner = NULL,
+         lease_expires_at = NULL,
+         fetched_at = NOW(),
+         updated_at = NOW()
+       WHERE page_task_id = ANY($1::uuid[])
+         AND status IN ('pending', 'deferred')`,
+      [pageTaskIds, failureReason]
+    );
+    return result.rowCount;
   }
 
   async getWebsiteTask(taskId) {
@@ -630,8 +672,8 @@ class EmailExtractorRepository {
     const fenced = workerId != null && leaseGeneration != null;
     const params = [
       taskId,
-      checkpoint === undefined ? null : JSON.stringify(checkpoint),
-      metrics === undefined ? null : JSON.stringify(metrics),
+      checkpoint === undefined ? null : pgJson(checkpoint),
+      metrics === undefined ? null : pgJson(metrics),
       pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null
     ];
     let fence = '';
@@ -662,7 +704,7 @@ class EmailExtractorRepository {
     const fenced = workerId != null && leaseGeneration != null;
     const params = [
       taskId, status, terminationReason, failureReason, lastError,
-      JSON.stringify(metrics || {}), JSON.stringify(checkpoint || {}),
+      pgJson(metrics || {}), pgJson(checkpoint || {}),
       pagesDiscovered ?? null, pagesCompleted ?? null, pagesFailed ?? null, emailsFound ?? null,
       nextAttemptAt
     ];
@@ -770,9 +812,9 @@ class EmailExtractorRepository {
   }) {
     const fenced = workerId != null && leaseGeneration != null;
     const params = [
-      pageTaskId, httpStatus, contentType, finalUrl, JSON.stringify(redirectChain || []),
+      pageTaskId, httpStatus, contentType, finalUrl, pgJson(redirectChain || []),
       fetchMethod, Boolean(cacheHit), Boolean(isJsRendered), responseBytes, elapsedMs,
-      extractedCount, discoveredCount, JSON.stringify(metadata || {})
+      extractedCount, discoveredCount, pgJson(metadata || {})
     ];
     let fence = '';
     if (fenced) {
@@ -815,9 +857,9 @@ class EmailExtractorRepository {
     const fenced = workerId != null && leaseGeneration != null;
     const params = [
       pageTaskId, status, httpStatus, contentType, finalUrl,
-      redirectChain && redirectChain.length ? JSON.stringify(redirectChain) : null,
+      redirectChain && redirectChain.length ? pgJson(redirectChain) : null,
       fetchMethod, failureReason, errorMessage, elapsedMs,
-      metadata ? JSON.stringify(metadata) : null, nextAttemptAt
+      metadata ? pgJson(metadata) : null, nextAttemptAt
     ];
     let fence = '';
     if (fenced) {
@@ -847,15 +889,20 @@ class EmailExtractorRepository {
     return result.rows[0] || null;
   }
 
-  async releasePageTask(pageTaskId, { decrementAttempt = true, workerId = null, leaseGeneration = null } = {}) {
+  async releasePageTask(pageTaskId, {
+    decrementAttempt = true, workerId = null, leaseGeneration = null,
+    nextAttemptAt = null, metadata = null
+  } = {}) {
     const fenced = workerId != null && leaseGeneration != null;
-    const params = [pageTaskId, decrementAttempt];
-    const fence = fenced ? ' AND status = \'running\' AND lease_owner = $3 AND lease_generation = $4' : '';
+    const params = [pageTaskId, decrementAttempt, nextAttemptAt, metadata ? pgJson(metadata) : null];
+    const fence = fenced ? ' AND status = \'running\' AND lease_owner = $5 AND lease_generation = $6' : '';
     if (fenced) params.push(workerId, leaseGeneration);
     const result = await this.pool.query(
       `UPDATE ${SCHEMA}.page_tasks SET
          status = 'pending',
          attempts = CASE WHEN $2::boolean THEN GREATEST(0, attempts - 1) ELSE attempts END,
+         next_attempt_at = COALESCE($3::timestamptz, next_attempt_at),
+         metadata = CASE WHEN $4::jsonb IS NULL THEN metadata ELSE metadata || $4::jsonb END,
          lease_owner = NULL,
          lease_expires_at = NULL,
          updated_at = NOW()
@@ -997,7 +1044,8 @@ class EmailExtractorRepository {
   }) {
     const cacheKey = createHash('sha256').update(normalizedUrl).digest('hex');
     // PostgreSQL TEXT cannot contain NUL bytes; some public pages do.
-    const safeHtml = typeof html === 'string' ? html.replace(/\u0000/g, '') : html;
+    // Lone UTF-16 surrogates are removed with the same pass. Valid pairs stay.
+    const safeHtml = typeof html === 'string' ? sanitizeUnicode(html.replace(/\u0000/g, '')) : html;
     const result = await this.pool.query(
       `INSERT INTO ${SCHEMA}.crawl_cache
         (cache_key, normalized_url, availability, http_status, final_url, redirect_chain, content_type,
@@ -1027,8 +1075,8 @@ class EmailExtractorRepository {
          updated_at = NOW()
        RETURNING *`,
       [
-        cacheKey, normalizedUrl, httpStatus, finalUrl, JSON.stringify(redirectChain || []),
-        contentType, fetchMethod, safeHtml, htmlBytes, contentHash, JSON.stringify(extraction || {}),
+        cacheKey, normalizedUrl, httpStatus, finalUrl, pgJson(redirectChain || []),
+        contentType, fetchMethod, safeHtml, htmlBytes, contentHash, pgJson(extraction || {}),
         expiresAt
       ]
     );
@@ -1065,7 +1113,7 @@ class EmailExtractorRepository {
        RETURNING *`,
       [
         cacheKey, normalizedUrl, availability, httpStatus, finalUrl,
-        JSON.stringify(redirectChain || []), contentType, fetchMethod, failureReason, errorMessage, Boolean(transient)
+        pgJson(redirectChain || []), contentType, fetchMethod, failureReason, errorMessage, Boolean(transient)
       ]
     );
     return result.rows[0];
@@ -1098,7 +1146,7 @@ class EmailExtractorRepository {
          last_success_at = COALESCE(EXCLUDED.last_success_at, dns_cache.last_success_at),
          updated_at = NOW()`,
       [
-        hostname, recordType, JSON.stringify(records || []), status, reason,
+        hostname, recordType, pgJson(records || []), status, reason,
         expiresAt, Boolean(transient), lastSuccessAt
       ]
     );
@@ -1119,7 +1167,7 @@ class EmailExtractorRepository {
          original_value = COALESCE(emails.original_value, EXCLUDED.original_value)
        RETURNING *`,
       [
-        emailId, normalizedEmail, originalValue || normalizedEmail, localPart, domain,
+        emailId, normalizedEmail, pgText(originalValue) || normalizedEmail, pgText(localPart), domain,
         registeredDomain, Boolean(isExternalProvider), role, validationStatus, Boolean(syntaxValid)
       ]
     );
@@ -1216,7 +1264,7 @@ class EmailExtractorRepository {
         [
           emailId, result.status, result.reason || null, Boolean(result.syntaxValid),
           result.dnsStatus || null, result.mxStatus || null, result.mailRoute || null,
-          JSON.stringify(result.mxRecords || []), Boolean(result.temporary),
+          pgJson(result.mxRecords || []), Boolean(result.temporary),
           result.temporary ? Math.max(0, Number(retrySeconds) || 0) : 0
         ]
       );
@@ -1236,9 +1284,9 @@ class EmailExtractorRepository {
         [
           emailId, jobId, attemptRow.rows[0].attempt, result.status, result.reason || null,
           Boolean(result.syntaxValid), result.domain || null, result.dnsStatus || null,
-          result.mxStatus || null, result.mailRoute || null, JSON.stringify(result.mxRecords || []),
-          JSON.stringify(result.aRecords || []), Boolean(result.temporary), Boolean(result.cacheHit),
-          result.durationMs ?? null, JSON.stringify(result.details || {})
+          result.mxStatus || null, result.mailRoute || null, pgJson(result.mxRecords || []),
+          pgJson(result.aRecords || []), Boolean(result.temporary), Boolean(result.cacheHit),
+          result.durationMs ?? null, pgJson(result.details || {})
         ]
       );
       await client.query('COMMIT');
@@ -1266,8 +1314,8 @@ class EmailExtractorRepository {
        RETURNING *`,
       [
         observationId, emailId, jobId, websiteId, websiteTaskId, pageTaskId,
-        sourceUrl, pageFinalUrl, pageKind, originalValue, extractionMethod,
-        fetchMethod, JSON.stringify(context || {})
+        pgText(sourceUrl), pgText(pageFinalUrl), pgText(pageKind), pgText(originalValue), extractionMethod,
+        fetchMethod, pgJson(context || {})
       ]
     );
     return result.rows[0] || null;
@@ -1335,7 +1383,7 @@ class EmailExtractorRepository {
          updated_at = NOW()`,
       [
         businessId, emailId, websiteId, status, associationScore, qualityScore,
-        JSON.stringify(evidence || {}), bestSourceUrl, bestPageKind, bestExtractionMethod,
+        pgJson(evidence || {}), bestSourceUrl, bestPageKind, bestExtractionMethod,
         observationCount, lastJobId
       ]
     );
@@ -1373,7 +1421,7 @@ class EmailExtractorRepository {
        RETURNING *`,
       [
         jobId || null, refs.websiteId || null, refs.websiteTaskId || null,
-        refs.pageTaskId || null, refs.emailId || null, code, JSON.stringify(details || {})
+        refs.pageTaskId || null, refs.emailId || null, code, pgJson(details || {})
       ]
     );
     return result.rows[0];

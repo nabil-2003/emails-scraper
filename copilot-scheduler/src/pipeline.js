@@ -683,7 +683,7 @@ function createPipeline({
     if (status.active && status.planId && status.planId !== planId) {
       throw new DependencyError(
         `Maps Worker is already executing plan ${status.planId}; cooperative release is required before starting ${planId}.`,
-        { code: 'WORKER_BUSY', statusCode: 409, retryable: true }
+        { code: 'WORKER_BUSY', dependsOnCode: 'WORKER_BUSY', statusCode: 409, retryable: true }
       );
     }
     try {
@@ -693,6 +693,12 @@ function createPipeline({
           error.dependsOnCode === 'WORKER_ALREADY_ACTIVE') {
         const latest = await clients.mapsWorker.status();
         if (latest.active && latest.planId === planId) return latest;
+        if (latest.active) {
+          throw new DependencyError(
+            `Maps Worker is already executing plan ${latest.planId || 'unknown'}; cooperative release is required before starting ${planId}.`,
+            { code: 'WORKER_BUSY', dependsOnCode: 'WORKER_BUSY', statusCode: 409, retryable: true }
+          );
+        }
       }
       throw error;
     }
@@ -1175,8 +1181,7 @@ function createPipeline({
     const count = await repository.upsertBusinessMembers(copilot.copilotId, items, { now });
     if (usedIncremental || incrementalMemberSync) {
       await repository.setCheckpoint(copilot.copilotId, 'm06_member_sync', {
-        updatedSince: syncStartedAt,
-        mode: usedIncremental ? 'incremental' : 'full'
+        updatedSince: syncStartedAt, mode: usedIncremental ? 'incremental' : 'full'
       }, { now });
     }
     return count;
@@ -1250,7 +1255,7 @@ function createPipeline({
   }
 
   async function advanceDeduplication(copilot, stage, context, now) {
-    const { inputCount, executionTerminal, coverageId, planId } = context;
+    const { inputCount, detailCompleted = 0, detailOutstanding = 0, executionTerminal, coverageId, planId } = context;
     await refreshBusinessMembers(copilot, coverageId, planId, now);
     if (isStageDone(stage)) return { status: 'done', stage };
     let cp = stage.checkpoint || {};
@@ -1329,7 +1334,9 @@ function createPipeline({
             activeInput: null,
             completedWaves: waveNumber,
             processedInput: Number(cp.activeInput || 0),
-            lastBusinessMembers: businessCount
+            lastBusinessMembers: businessCount,
+            processedDetails: Number(cp.activeDetails || 0),
+            activeDetails: null
           };
           const updated = await updateStageProgress(copilot.copilotId, 'deduplication', {
             status: 'running', started: true, metrics, checkpoint: cp, lastError: null
@@ -1358,7 +1365,9 @@ function createPipeline({
       }
     }
 
-    if (executionTerminal && inputCount <= processedInput) {
+    const processedDetails = Number(cp.processedDetails || 0);
+    if (executionTerminal && detailOutstanding === 0 && inputCount <= processedInput &&
+        detailCompleted <= processedDetails) {
       const finalized = cp.finalized === true;
       const updated = await markStageDone(copilot.copilotId, 'deduplication', {
         now,
@@ -1372,7 +1381,7 @@ function createPipeline({
       return { status: 'done', stage: updated, finalizedNow: !finalized };
     }
 
-    if (inputCount > processedInput) {
+    if (inputCount > processedInput || detailCompleted > processedDetails) {
       if (!await enrichmentAvailable('deduplication')) return { status: 'active', stage };
       const waveNumber = completedWaves + 1;
       const request = dedupRequest(copilot, coverageId, planId, waveNumber);
@@ -1397,6 +1406,7 @@ function createPipeline({
         activeJobExternalId: job.externalId,
         activeWaveSeq: waveNumber,
         activeInput: inputCount,
+        activeDetails: detailCompleted,
         totalWavesStarted: Number(cp.totalWavesStarted || 0) + 1
       };
       const updated = await updateStageProgress(copilot.copilotId, 'deduplication', {
@@ -1430,6 +1440,25 @@ function createPipeline({
       (job?.requestPayload?.filters?.businessId ? [job.requestPayload.filters.businessId] : []);
   }
 
+  function websiteIdentity(member) {
+    let website = String(member.websiteUrl || '').trim();
+    if (website) {
+      try { const url = new URL(website); url.hash = ''; website = url.toString(); }
+      catch { website = website.toLowerCase(); }
+    }
+    return JSON.stringify([member.businessId, website]);
+  }
+
+  function extractionIdentities(job) {
+    return Array.isArray(job?.requestPayload?.memberIdentities)
+      ? job.requestPayload.memberIdentities : [];
+  }
+
+  function submitExtraction(payload) {
+    const { memberIdentities, ...request } = payload;
+    return clients.extractor.createJob(request);
+  }
+
   function extractionSlotUse(job) {
     const metrics = job?.result?.metrics || {};
     const active = Number(metrics.activeWebsiteWorkers);
@@ -1452,7 +1481,7 @@ function createPipeline({
         job = await submitExternalJob({
           copilotId: copilot.copilotId, stage: 'extraction', kind: 'm07.extraction_job',
           requestKey: job.requestKey, requestPayload: job.requestPayload, correlationId: null, now,
-          invoke: payload => clients.extractor.createJob(payload),
+          invoke: submitExtraction,
           interpret: body => ({ externalId: body.jobId, status: mapSimpleJobStatus(body), result: summarizeSimpleJob(body) })
         });
       } else {
@@ -1505,16 +1534,20 @@ function createPipeline({
         `Extraction job ${failed.externalId} ${failed.status}`, { code: 'EXTRACTION_JOB_FAILED', retryable: true }
       ), now, { checkpointPatch: { ...cp, extractionResumePending: true } });
     }
-    const finishedIds = [...new Set([
-      ...jobs.filter((job) => job.status === 'completed').flatMap(extractionBusinessIds),
-      ...running.flatMap((job) => job.result?.metrics?.settledBusinessIds || [])
-    ])];
-    const inflightIds = [...new Set(running.flatMap(extractionBusinessIds))];
-    const pending = await repository.listPendingBusinessMembers(copilot.copilotId, {
-      completedIds: [...new Set([...finishedIds, ...inflightIds])], limit: config.extractionBatchSize || 100
-    });
-    const total = await repository.countBusinessMembers(copilot.copilotId);
-    const pendingTotal = await repository.countPendingBusinessMembers(copilot.copilotId, finishedIds);
+    const members = await listAllPages((limit, offset) =>
+      repository.listBusinessMembers(copilot.copilotId, { limit, offset }));
+    const completedIdentities = new Set(jobs.filter(job => job.status === 'completed').flatMap(extractionIdentities));
+    const activeIdentities = new Set(running.flatMap(extractionIdentities));
+    const legacyCompletedIds = new Set(jobs.filter(job => job.status === 'completed' &&
+      !extractionIdentities(job).length).flatMap(extractionBusinessIds));
+    const legacyActiveIds = new Set(running.filter(job => !extractionIdentities(job).length).flatMap(extractionBusinessIds));
+    const completed = member => completedIdentities.has(websiteIdentity(member)) ||
+      (!member.websiteUrl && legacyCompletedIds.has(member.businessId));
+    const pendingMembers = members.filter(member => !completed(member) &&
+      !activeIdentities.has(websiteIdentity(member)) && !legacyActiveIds.has(member.businessId));
+    const pending = pendingMembers.slice(0, config.extractionBatchSize || 100);
+    const total = members.length;
+    const pendingTotal = members.filter(member => !completed(member)).length;
     const completedCount = total - pendingTotal;
     const leadRows = await listAllPages((limit, offset) => repository.listLeadMembers(copilot.copilotId, { limit, offset }));
     const leadCount = new Set(leadRows.map(row => row.businessId)).size;
@@ -1535,16 +1568,18 @@ function createPipeline({
     const holdForRecovery = completedThisTick && running.length === 0;
     if (freeSlots > 0 && pending.length && !holdForRecovery) {
       const businessIds = pending.map(b => b.businessId).sort();
-      const digest = require('node:crypto').createHash('sha256').update(JSON.stringify(businessIds)).digest('hex');
+      const memberIdentities = pending.map(websiteIdentity).sort();
+      const digest = require('node:crypto').createHash('sha256').update(JSON.stringify(memberIdentities)).digest('hex');
       const key = `extract:batch:${digest}`;
       const includeSocial = copilot.completionConditions?.includeSocial ?? config.includeSocial;
       const job = await submitExternalJob({
         copilotId: copilot.copilotId, stage: 'extraction', kind: 'm07.extraction_job',
         requestKey: key, requestPayload: {
+          memberIdentities,
           mode: 'incremental', idempotencyKey: `m08:${copilot.copilotId}:${key}`,
           filters: { ...(businessIds.length === 1 ? { businessId: businessIds[0] } : { businessIds }), includeSocial }
         },
-        correlationId: null, now, invoke: payload => clients.extractor.createJob(payload),
+        correlationId: null, now, invoke: submitExtraction,
         interpret: body => ({ externalId: body.jobId, status: mapSimpleJobStatus(body), result: summarizeSimpleJob(body) })
       });
       running.push(job);
@@ -1661,6 +1696,56 @@ function createPipeline({
     const coverageId = stages.coverage?.checkpoint?.coverageMode === 'm05'
       ? (stages.coverage?.externalId || stages.coverage?.checkpoint?.coverageId)
       : null;
+    const coverageDone = isStageDone(stages.coverage);
+
+    async function savePauseState() {
+      await repository.setCheckpoint(copilot.copilotId, pauseKey, state, { now });
+    }
+
+    async function resolveOwnedPlans() {
+      if (!coverageId) return planId ? [planId] : [];
+      try {
+        const coverage = await clients.coverage.get(coverageId);
+        return [...new Set(Object.values(coverage?.city_data?.plans ||
+          coverage?.cityData?.plans || {}).filter(Boolean))];
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function classifyWorker(worker, ownedPlans) {
+      if (!worker) return 'unverified';
+      if (worker.planId) {
+        return ownedPlans.includes(worker.planId) ? 'owned' : 'foreign';
+      }
+      if (worker.active) return 'unverified';
+      return 'idle';
+    }
+
+    async function noteOwnershipIssue(reason, worker) {
+      if (state.ownershipAnomalyRecorded) return;
+      state.ownershipAnomalyRecorded = true;
+      await repository.addAnomaly(copilot.copilotId, {
+        stage: 'coverage',
+        code: 'WORKER_OWNERSHIP_UNVERIFIED',
+        message: 'Maps Worker ownership cannot be reconciled without explicit release confirmation',
+        details: {
+          leaseId: lease.leaseId,
+          reason,
+          workerPlanId: worker?.planId || null,
+          workerActive: Boolean(worker?.active)
+        },
+        now
+      });
+    }
+
+    async function readWorkerStatus() {
+      try {
+        return { worker: await clients.mapsWorker.status() };
+      } catch (error) {
+        return { worker: null, error };
+      }
+    }
 
     if (!state.initiated) {
       const pauseReason = copilot.userPaused
@@ -1673,10 +1758,12 @@ function createPipeline({
         initiatedAt: now,
         pauseReason,
         releaseReason: lease.releaseReason || null,
+        workerPauseRequested: false,
         workerReleased: false,
-        coveragePaused: false
+        coveragePaused: false,
+        workerReleaseConfirmedAt: null
       };
-      if (coverageId && !isStageDone(stages.coverage)) {
+      if (coverageId && !coverageDone) {
         try {
           await clients.coverage.pause(coverageId);
           state.coveragePaused = true;
@@ -1686,46 +1773,16 @@ function createPipeline({
       }
       // Before M05 exists, M08 still owns the in-flight M03 plan.
       // Once city coverage exists, M05 owns its zone plans.
-      if (planId && (!copilot.city || !coverageId) && !isStageDone(stages.coverage)) {
+      if (planId && (!copilot.city || !coverageId) && !coverageDone) {
         try {
           await clients.planner.pausePlan(planId);
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
       }
-      if (planId && !(copilot.city && !coverageId)) {
-        try {
-          const worker = await clients.mapsWorker.status();
-          if (worker.active || worker.planId) {
-            const coverage = coverageId ? await clients.coverage.get(coverageId) : null;
-            const ownedPlans = coverageId
-              ? Object.values(coverage?.city_data?.plans || coverage?.cityData?.plans || {})
-              : [planId];
-            if (worker.planId && !ownedPlans.includes(worker.planId)) {
-              throw new DependencyError('Worker ownership cannot be verified for cooperative release', {
-                code: 'WORKER_OWNERSHIP_UNVERIFIED', statusCode: 409, retryable: false
-              });
-            }
-            await clients.mapsWorker.pause();
-            state.workerPauseRequested = true;
-          } else {
-            state.workerReleased = true;
-          }
-        } catch (error) {
-          if (error instanceof DependencyError && error.httpStatusCode === 409 &&
-              error.dependsOnCode === 'WORKER_NOT_ACTIVE') {
-            state.workerReleased = true;
-          } else if (error?.dependsOnCode === 'WORKER_OWNERSHIP_UNVERIFIED' || error?.code === 'WORKER_OWNERSHIP_UNVERIFIED' || !(error instanceof DependencyError && error.httpStatusCode === 409)) {
-            throw error;
-          }
-        }
-      } else if (!planId) {
-        state.workerReleased = true;
-      }
       if (lease.releaseReason !== 'round_robin_quantum_expired') {
         await releaseActiveJobs(copilot.copilotId, now);
       }
-      await repository.setCheckpoint(copilot.copilotId, pauseKey, state, { now });
       await setWorkState(copilot.copilotId, {
         needsResume: true,
         coveragePaused: state.coveragePaused,
@@ -1735,48 +1792,157 @@ function createPipeline({
         message: 'Requested cooperative pause and checkpoint preservation',
         details: { leaseId: lease.leaseId, coveragePaused: state.coveragePaused }, now
       });
+      await savePauseState();
     } else {
-      state = (await repository.getCheckpoint(copilot.copilotId, pauseKey))?.cursor || state;
+      // Re-confirm worker ownership and release on every attempt. Persisted
+      // checkpoints never allow the slot to be freed without M04 confirmation.
+      state = { ...state, workerReleased: false };
     }
 
-    if (!state.workerReleased && planId) {
-      let worker;
-      try {
-        worker = await clients.mapsWorker.status();
-      } catch (error) {
-        if (error instanceof DependencyError && error.httpStatusCode >= 500) {
-          return { status: 'pending', reason: 'worker_status_unavailable' };
-        }
-        throw error;
-      }
-      if (!worker.active && !worker.planId) {
-        state.workerReleased = true;
-      } else {
-        const paused = worker.status === 'paused' ||
-          ['paused', 'interrupted'].includes(worker.currentExecution?.status);
-        if (paused) {
-          try {
-            await clients.mapsWorker.release(worker.planId || planId);
-          } catch (error) {
-            if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
-          }
-          state.workerReleased = true;
+    const ownedPlans = await resolveOwnedPlans();
+    if (ownedPlans === null) {
+      state.workerReleased = false;
+      await savePauseState();
+      return { status: 'pending', reason: 'coverage_ownership_unavailable' };
+    }
+
+    let workerResult = await readWorkerStatus();
+    let worker = workerResult.worker;
+    if (!worker) {
+      state.workerReleased = false;
+      await savePauseState();
+      return { status: 'pending', reason: 'worker_status_unavailable' };
+    }
+
+    let ownership = classifyWorker(worker, ownedPlans);
+    if (ownership === 'foreign' || ownership === 'unverified') {
+      if (ownership === 'foreign' && worker.planId &&
+          await repository.orphanedScheduledPlan?.(worker.planId)) {
+        if (worker.active && worker.status !== 'paused') {
+          await clients.mapsWorker.pause();
         } else {
-          const elapsed = now.getTime() - toDate(state.initiatedAt, now).getTime();
-          if (elapsed >= config.preemptionConfirmationTimeoutMs) {
-            // The scheduler records the timeout and keeps this releasing lease
-            // (and therefore its worker slot) owned until release is confirmed.
-            return { status: 'pending', reason: 'timeout_elapsed' };
-          }
-          return { status: 'pending', reason: 'waiting_for_worker_pause', workerStatus: worker.status };
+          await clients.mapsWorker.release(worker.planId);
         }
+        state.workerReleased = false;
+        await savePauseState();
+        return { status: 'pending', reason: 'orphaned_scheduled_worker_releasing' };
       }
-      await repository.setCheckpoint(copilot.copilotId, pauseKey, state, { now });
+      await noteOwnershipIssue(ownership, worker);
+      state.workerReleased = false;
+      await savePauseState();
+      return {
+        status: 'pending',
+        reason: ownership === 'foreign' ? 'worker_plan_foreign' : 'worker_ownership_unverified',
+        workerStatus: worker.status || null
+      };
     }
 
-    if (!state.workerReleased && !planId) state.workerReleased = true;
+    if (ownership === 'owned' && worker.active && state.workerPauseRequested !== true &&
+        worker.status !== 'paused' &&
+        !['paused', 'interrupted'].includes(worker.currentExecution?.status)) {
+      try {
+        await clients.mapsWorker.pause();
+        state.workerPauseRequested = true;
+      } catch (error) {
+        if (!(error instanceof DependencyError && error.httpStatusCode === 409 &&
+              error.dependsOnCode === 'WORKER_NOT_ACTIVE')) {
+          state.workerReleased = false;
+          await savePauseState();
+          return { status: 'pending', reason: 'worker_pause_unavailable' };
+        }
+      }
+      workerResult = await readWorkerStatus();
+      worker = workerResult.worker;
+      if (!worker) {
+        state.workerReleased = false;
+        await savePauseState();
+        return { status: 'pending', reason: 'worker_status_unavailable' };
+      }
+      ownership = classifyWorker(worker, ownedPlans);
+      if (ownership === 'foreign' || ownership === 'unverified') {
+        await noteOwnershipIssue(ownership, worker);
+        state.workerReleased = false;
+        await savePauseState();
+        return {
+          status: 'pending',
+          reason: ownership === 'foreign' ? 'worker_plan_foreign' : 'worker_ownership_unverified',
+          workerStatus: worker.status || null
+        };
+      }
+    }
+
+    if (ownership === 'idle') {
+      state.workerReleased = true;
+      state.workerReleaseConfirmedAt = now;
+      await savePauseState();
+    } else {
+      const paused = worker.status === 'paused' ||
+        ['paused', 'interrupted'].includes(worker.currentExecution?.status);
+      const canRelease = !worker.active || paused;
+      if (!canRelease) {
+        const elapsed = now.getTime() - toDate(state.initiatedAt, now).getTime();
+        state.workerReleased = false;
+        await savePauseState();
+        if (elapsed >= config.preemptionConfirmationTimeoutMs) {
+          // The scheduler records the timeout and keeps this releasing lease
+          // (and therefore its worker slot) owned until release is confirmed.
+          return { status: 'pending', reason: 'timeout_elapsed', workerStatus: worker.status };
+        }
+        return { status: 'pending', reason: 'waiting_for_worker_pause', workerStatus: worker.status };
+      }
+      let releaseFailed = false;
+      try {
+        await clients.mapsWorker.release(worker.planId || planId);
+      } catch (error) {
+        if (error instanceof DependencyError && error.httpStatusCode === 409 &&
+            error.dependsOnCode === 'WORKER_NOT_ACTIVE') {
+          // Confirmation below decides whether the release was actually safe.
+        } else if (error instanceof DependencyError && error.httpStatusCode === 409 &&
+            error.dependsOnCode === 'PLAN_MISMATCH') {
+          await noteOwnershipIssue('release_plan_mismatch', worker);
+          state.workerReleased = false;
+          await savePauseState();
+          return { status: 'pending', reason: 'worker_plan_mismatch' };
+        } else {
+          releaseFailed = true;
+        }
+      }
+      if (releaseFailed) {
+        state.workerReleased = false;
+        await savePauseState();
+        return { status: 'pending', reason: 'worker_release_unavailable' };
+      }
+      const confirmedResult = await readWorkerStatus();
+      if (!confirmedResult.worker) {
+        state.workerReleased = false;
+        await savePauseState();
+        return { status: 'pending', reason: 'worker_status_unavailable' };
+      }
+      const confirmed = confirmedResult.worker;
+      if (!confirmed.active && !confirmed.planId) {
+        state.workerReleased = true;
+        state.workerReleaseConfirmedAt = now;
+        await savePauseState();
+      } else {
+        const confirmedOwnership = classifyWorker(confirmed, ownedPlans);
+        if (confirmedOwnership === 'foreign' || confirmedOwnership === 'unverified') {
+          await noteOwnershipIssue(confirmedOwnership, confirmed);
+        }
+        if (confirmed.status !== 'paused') state.workerPauseRequested = false;
+        state.workerReleased = false;
+        await savePauseState();
+        return {
+          status: 'pending',
+          reason: confirmedOwnership === 'foreign'
+            ? 'worker_plan_foreign'
+            : 'worker_release_unconfirmed',
+          workerStatus: confirmed.status || null
+        };
+      }
+    }
+
     if (!state.workerReleased) {
-      return { status: 'pending', reason: 'waiting_for_worker_release' };
+      return { status: 'pending', reason: 'worker_release_unconfirmed' };
     }
 
     const target = copilot.cancelRequested ? 'cancelled' : 'paused';
@@ -1799,6 +1965,7 @@ function createPipeline({
       },
       details: {
         workerReleased: true,
+        workerReleaseConfirmedAt: state.workerReleaseConfirmedAt || now,
         planId,
         coverageId,
         cooperativePauseState: state
@@ -1931,8 +2098,33 @@ function createPipeline({
         coverageMetrics.businesses ?? 0)
       : Number(coverageMetrics.completedJobs ?? 0);
 
+    let detailPlanIds = [planId].filter(Boolean);
+    if (coverageCheckpoint.coverageMode === 'm05' && coverageId) {
+      const detailCoverage = await clients.coverage.get(coverageId);
+      detailPlanIds = [...new Set(Object.values(detailCoverage.city_data?.plans ||
+        detailCoverage.cityData?.plans || {}).filter(Boolean))];
+    }
+    const detailMetrics = [];
+    for (const detailPlanId of detailPlanIds) {
+      detailMetrics.push(await clients.mapsWorker.detailMetrics(detailPlanId));
+    }
+    const detailCompleted = detailMetrics.reduce((sum, item) => sum + Number(item.completed || 0), 0);
+    const detailOutstanding = detailMetrics.reduce((sum, item) => sum + Number(item.pending || 0) +
+      Number(item.running || 0) + Number(item.retrying || 0), 0);
+    const detailBlocked = detailMetrics.reduce((sum, item) => sum + Number(item.blocked || 0), 0);
+    const detailFailed = detailMetrics.reduce((sum, item) => sum + Number(item.failed || 0), 0);
+    if (detailBlocked || detailFailed) {
+      return markStageBlocked(copilotId, 'deduplication', {
+        code: detailBlocked ? 'DETAIL_TASKS_BLOCKED' : 'DETAIL_TASKS_FAILED',
+        message: 'M05 detail tasks are blocked or failed',
+        details: { blocked: detailBlocked, failed: detailFailed }, now
+      });
+    }
+
     const dedupContext = {
       inputCount,
+      detailCompleted,
+      detailOutstanding,
       executionTerminal: coverageDone,
       coverageId,
       planId
@@ -1990,23 +2182,53 @@ function createPipeline({
   async function releaseDiscovery(copilot, lease, now, completion = null) {
     const stages = stageMap(await repository.getStages(copilot.copilotId));
     if (!isStageDone(stages.coverage)) return false;
-    const worker = await clients.mapsWorker.status();
-    let ownedPlans = [stages.search_plan?.externalId];
-    if (stages.coverage.checkpoint?.coverageMode === 'm05') {
-      const coverage = await clients.coverage.get(stages.coverage.externalId || stages.coverage.checkpoint.coverageId);
-      ownedPlans = Object.values(coverage.city_data?.plans || coverage.cityData?.plans || {});
+    let worker;
+    try {
+      worker = await clients.mapsWorker.status();
+    } catch (error) {
+      return false;
     }
-    if (worker.active) return false;
+    if (!worker || worker.active) return false;
+    let ownedPlans = [stages.search_plan?.externalId || stages.search_plan?.checkpoint?.planId].filter(Boolean);
+    if (stages.coverage.checkpoint?.coverageMode === 'm05') {
+      try {
+        const coverage = await clients.coverage.get(
+          stages.coverage.externalId || stages.coverage.checkpoint.coverageId
+        );
+        ownedPlans = [...new Set(Object.values(
+          coverage?.city_data?.plans || coverage?.cityData?.plans || {}
+        ).filter(Boolean))];
+      } catch (error) {
+        return false;
+      }
+    }
     if (worker.planId) {
       if (!ownedPlans.includes(worker.planId)) {
         await repository.addAnomaly(copilot.copilotId, { stage: 'coverage', code: 'DISCOVERY_RELEASE_OWNERSHIP_UNVERIFIED',
           message: 'Cannot release a worker assigned to an unrelated plan', details: { planId: worker.planId }, now });
         return false;
       }
-      await clients.mapsWorker.release(worker.planId);
-      const confirmed = await clients.mapsWorker.status();
-      if (confirmed.active || confirmed.planId) return false;
+      try {
+        await clients.mapsWorker.release(worker.planId);
+      } catch (error) {
+        if (error instanceof DependencyError && error.httpStatusCode === 409 &&
+            error.dependsOnCode === 'PLAN_MISMATCH') {
+          await repository.addAnomaly(copilot.copilotId, {
+            stage: 'coverage', code: 'DISCOVERY_RELEASE_OWNERSHIP_UNVERIFIED',
+            message: 'Maps Worker plan changed while releasing discovery ownership',
+            details: { planId: worker.planId }, now
+          });
+        }
+        return false;
+      }
     }
+    let confirmed;
+    try {
+      confirmed = await clients.mapsWorker.status();
+    } catch (error) {
+      return false;
+    }
+    if (!confirmed || confirmed.active || confirmed.planId) return false;
     await setWorkState(copilot.copilotId, { discoveryReleased: true, discoveryReleasedAt: now }, now);
     await repository.finalizeLease({ leaseId: lease.leaseId, state: 'released', copilotStatus: completion ? 'completed' : copilot.status,
       completionType: completion?.completionType || null, completionReason: completion?.completionReason || null,

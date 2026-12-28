@@ -15,6 +15,121 @@ async function fixture() {
   return { ...ctx, copilot, pipeline };
 }
 
+async function detailWaveFixture() {
+  const c = await fixture();
+  const now = c.clock.now();
+  c.clientState.coverage.city_data = { plans: { Dentists: c.ids.plan } };
+  c.clientState.businesses = [{ businessId: c.ids.business1 }];
+  c.clients.deduplication.listBusinesses = async ({ limit, offset }) => ({
+    total: 1, items: c.clientState.businesses.slice(offset, offset + limit)
+  });
+  let metrics = { completed: 0, pending: 0, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  c.clients.mapsWorker.detailMetrics = async (planId) => {
+    assert.equal(planId, c.ids.plan);
+    return { ...metrics };
+  };
+  for (const name of ['geographic', 'search_plan']) {
+    await c.repository.updateStage(c.copilot.copilotId, name, { status: 'completed', externalId: c.ids.plan }, { now });
+  }
+  await c.repository.updateStage(c.copilot.copilotId, 'coverage', {
+    status: 'completed', externalId: c.ids.coverage,
+    checkpoint: { coverageMode: 'm05', coverageId: c.ids.coverage, coverageMetrics: { businesses: 0 } }
+  }, { now });
+  return { ...c, now, get metrics() { return metrics; }, set metrics(value) { metrics = value; } };
+}
+
+test('same business count with completed detail work starts an M06 wave', async () => {
+  const c = await detailWaveFixture();
+  c.metrics = { completed: 1, pending: 0, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.dedupJobs.size, 1);
+  assert.equal((await c.repository.getStage(c.copilot.copilotId, 'deduplication')).checkpoint.activeDetails, 1);
+});
+
+test('unchanged detail counters do not start an additional M06 wave', async () => {
+  const c = await detailWaveFixture();
+  c.metrics = { completed: 1, pending: 0, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  const job = [...c.clientState.dedupJobs.values()][0];
+  job.status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.dedupJobs.size, 1);
+});
+
+test('detail updates during an active M06 wave start a subsequent wave', async () => {
+  const c = await detailWaveFixture();
+  c.metrics = { completed: 1, pending: 0, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  const first = [...c.clientState.dedupJobs.values()][0];
+  c.metrics = { completed: 2, pending: 0, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  first.status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.dedupJobs.size, 2);
+});
+
+test('pending detail tasks prevent M06 completion', async () => {
+  const c = await detailWaveFixture();
+  await c.repository.updateStage(c.copilot.copilotId, 'deduplication', {
+    status: 'running', started: true, checkpoint: { completedWaves: 1, processedInput: 0, processedDetails: 0 }
+  }, { now: c.now });
+  c.metrics = { completed: 0, pending: 1, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.notEqual((await c.repository.getStage(c.copilot.copilotId, 'deduplication')).status, 'completed');
+});
+
+async function extractionIdentityFixture() {
+  const c = await detailWaveFixture();
+  c.clientState.businesses[0].websiteUrlPrimary = 'https://first.example/';
+  c.metrics = { completed: 0, pending: 1, running: 0, retrying: 0, blocked: 0, failed: 0 };
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.extractionJobs.size, 1);
+  return c;
+}
+
+test('changed website redispatches a processed business and preserves the M07 request contract', async () => {
+  const c = await extractionIdentityFixture();
+  [...c.clientState.extractionJobs.values()][0].status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  c.clientState.businesses[0].websiteUrlPrimary = 'https://second.example/';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.extractionJobs.size, 2);
+  const requests = c.calls.filter(call => call.name === 'extractor.createJob');
+  assert.equal(requests[0].args[0].memberIdentities, undefined);
+  assert.equal(requests[1].args[0].memberIdentities, undefined);
+  assert.notEqual(requests[0].args[0].idempotencyKey, requests[1].args[0].idempotencyKey);
+});
+
+test('unchanged website does not create another extraction batch', async () => {
+  const c = await extractionIdentityFixture();
+  [...c.clientState.extractionJobs.values()][0].status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.extractionJobs.size, 1);
+});
+
+test('website changed during an active extraction batch remains pending afterward', async () => {
+  const c = await extractionIdentityFixture();
+  c.clientState.businesses[0].websiteUrlPrimary = 'https://during.example/';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  [...c.clientState.extractionJobs.values()][0].status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.extractionJobs.size, 2);
+});
+
+test('restart uses persisted extraction identities to redispatch a changed website', async () => {
+  const c = await extractionIdentityFixture();
+  [...c.clientState.extractionJobs.values()][0].status = 'completed';
+  await c.pipeline.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  c.clientState.businesses[0].websiteUrlPrimary = 'https://after-restart.example/';
+  const restarted = createPipeline({ ...c, config: testConfig(),
+    checkpoints: createCheckpointManager({ repository: c.repository }) });
+  await restarted.advance({ copilotId: c.copilot.copilotId, enrichmentOnly: true, now: c.now });
+  assert.equal(c.clientState.extractionJobs.size, 2);
+});
+
 test('historical membership uses only M05 verified plans, paginates and is idempotent and isolated', async () => {
   const c = await fixture();
   c.clientState.coverage.city_data = { plans: { Dentists: c.ids.plan } };
@@ -90,6 +205,38 @@ test('Maps rotation releases discovery without pausing enrichment jobs', async (
   assert.equal(c.calls.filter(call => ['deduplication.pauseJob', 'extractor.pauseJob'].includes(call.name)).length, 0);
   assert.equal(c.calls.filter(call => call.name === 'coverage.pause').length, 1);
   assert.equal(c.calls.filter(call => call.name === 'planner.pausePlan').length, 0);
+});
+
+test('M08 releases an orphan scheduled foreign plan and can reassign after confirmation', async () => {
+  const c = await fixture();
+  const now = c.clock.now();
+  await c.repository.updateStage(c.copilot.copilotId, 'search_plan', {
+    status: 'completed', externalId: c.ids.plan
+  }, { now });
+  c.clientState.worker = { active: true, planId: 'orphan-scheduled-plan', status: 'running' };
+  c.repository.orphanedScheduledPlan = async planId => planId === 'orphan-scheduled-plan' ? 'other-copilot' : null;
+  const lease = { leaseId: 'quarantined', releaseReason: 'worker_ownership_reconciliation' };
+  assert.equal((await c.pipeline.handleReleasing(c.copilot, lease, now)).reason,
+    'orphaned_scheduled_worker_releasing');
+  assert.equal(c.calls.filter(call => call.name === 'mapsWorker.pause').length, 1);
+  assert.equal((await c.pipeline.handleReleasing(c.copilot, lease, now)).reason,
+    'orphaned_scheduled_worker_releasing');
+  assert.equal(c.calls.filter(call => call.name === 'mapsWorker.release').length, 1);
+  assert.equal((await c.pipeline.handleReleasing(c.copilot, lease, now)).status, 'finalized');
+});
+
+test('M08 preserves an unrelated standalone foreign plan during reconciliation', async () => {
+  const c = await fixture();
+  const now = c.clock.now();
+  await c.repository.updateStage(c.copilot.copilotId, 'search_plan', {
+    status: 'completed', externalId: c.ids.plan
+  }, { now });
+  c.clientState.worker = { active: true, planId: 'standalone-plan', status: 'running' };
+  c.repository.orphanedScheduledPlan = async () => null;
+  const result = await c.pipeline.handleReleasing(c.copilot,
+    { leaseId: 'quarantined', releaseReason: 'worker_ownership_reconciliation' }, now);
+  assert.equal(result.reason, 'worker_plan_foreign');
+  assert.equal(c.calls.filter(call => ['mapsWorker.pause', 'mapsWorker.release'].includes(call.name)).length, 0);
 });
 
 test('legacy persisted Maps leases no longer reserve enrichment pools', () => {

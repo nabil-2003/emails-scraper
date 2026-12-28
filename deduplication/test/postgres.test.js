@@ -903,3 +903,410 @@ test('REST API validates input, paginates and exposes jobs, businesses, websites
     await pool.end();
   }
 });
+
+test('late source enrichment updates the existing observation and canonical website without duplicates or a website-only merge', { skip }, async () => {
+  const { pool, repository, fixture, service } = await setup('late-enrich');
+  try {
+    const placeId = syntheticPlaceId();
+    const otherPlaceId = syntheticPlaceId();
+    const late = await fixture.addObservation({
+      placeId,
+      companyName: 'Late Enrichment Cafe',
+      website: null,
+      phone: null,
+      address: null,
+      category: 'Cafe',
+      latitude: 31.63,
+      longitude: -8.01
+    });
+    const child = await fixture.addObservation({
+      listingId: `late-child-${randomUUID()}`,
+      companyName: 'Annex Kiosk Z9',
+      website: null,
+      phone: null,
+      address: null,
+      category: 'Cafe',
+      latitude: 31.63,
+      longitude: -8.01
+    });
+    const sharedWebsite = 'https://late-enrichment.example/contact';
+    const other = await fixture.addObservation({
+      placeId: otherPlaceId,
+      companyName: 'Unrelated Bakery',
+      website: sharedWebsite,
+      phone: null,
+      address: '50 Far Street',
+      category: 'Bakery',
+      latitude: 48.85,
+      longitude: 2.35
+    });
+
+    const initial = await runJob({ service, repository, fixture, mode: 'backfill' });
+    assert.equal(initial.status, 'completed');
+    const before = await pool.query(
+      `SELECT observation_id, business_id, website_url_normalized
+       FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [late.businessId]
+    );
+    assert.equal(before.rows.length, 1);
+    assert.equal(before.rows[0].website_url_normalized, null);
+    const observationId = before.rows[0].observation_id;
+    const childObservation = await pool.query(
+      `SELECT observation_id, business_id FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [child.businessId]
+    );
+    const lateBusinessId = before.rows[0].business_id;
+    const childBusinessId = childObservation.rows[0].business_id;
+    const client = await pool.connect();
+    let merge;
+    try {
+      await client.query('BEGIN');
+      merge = await repository.mergeClusters(
+        client, initial.job_id, lateBusinessId, childBusinessId,
+        { score: 1, reason: 'test_merge', evidence: { rule: 'TEST_FORCED' } },
+        DEFAULT_THRESHOLDS
+      );
+      await client.query('COMMIT');
+    } finally {
+      client.release();
+    }
+    assert.equal(merge.merged, true);
+    const mergedCount = Number((await pool.query(
+      `SELECT observation_count FROM deduplication.businesses WHERE business_id = $1`,
+      [lateBusinessId]
+    )).rows[0].observation_count);
+
+    await pool.query(
+      `UPDATE maps_worker.businesses
+       SET website = $2, phone_number = $3, address = $4, business_category = $5,
+           raw_details = COALESCE(raw_details, '{}'::jsonb) || $6::jsonb
+       WHERE business_id = $1`,
+      [
+        late.businessId,
+        sharedWebsite,
+        '+1 202 555 0177',
+        '1 Rue Late',
+        'Restaurant',
+        JSON.stringify({ detailEnrichment: { status: 'website_found' } })
+      ]
+    );
+
+    const cursorJob = {
+      mode: 'incremental',
+      batch_size: 100,
+      filters: { planId: fixture.planId },
+      checkpoint: { createdAt: '2999-01-01T00:00:00.000Z', businessId: 'ffffffff-ffff-ffff-ffff-ffffffffffff' }
+    };
+    const claimed = await repository.claimSourceBatch(cursorJob);
+    assert.ok(claimed.some((row) => row.business_id === late.businessId));
+
+    const enriched = await runJob({ service, repository, fixture, mode: 'incremental' });
+    assert.equal(enriched.status, 'completed');
+    assert.ok(enriched.metrics.outcomes.observation_enriched >= 1);
+    assert.equal(enriched.metrics.websiteLinksCreated, 1);
+
+    const after = await pool.query(
+      `SELECT observation_id, business_id, website_url_normalized, category_raw, raw_details
+       FROM deduplication.source_observations WHERE observation_id = $1`,
+      [observationId]
+    );
+    assert.equal(after.rows.length, 1);
+    assert.equal(after.rows[0].business_id, lateBusinessId);
+    assert.equal(after.rows[0].website_url_normalized, 'https://late-enrichment.example/contact');
+    assert.equal(after.rows[0].category_raw, 'Restaurant');
+    assert.equal(after.rows[0].raw_details.detailEnrichment.status, 'website_found');
+    const childAfter = await pool.query(
+      `SELECT observation_id, business_id FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [child.businessId]
+    );
+    assert.equal(childAfter.rows[0].observation_id, childObservation.rows[0].observation_id);
+    assert.equal(childAfter.rows[0].business_id, childBusinessId);
+
+    const root = await pool.query(
+      `SELECT observation_count, website_url_primary, phone_primary, address, category, conflicts, updated_at
+       FROM deduplication.businesses WHERE business_id = $1`,
+      [lateBusinessId]
+    );
+    assert.equal(Number(root.rows[0].observation_count), mergedCount);
+    assert.equal(root.rows[0].website_url_primary, 'https://late-enrichment.example/contact');
+    assert.equal(root.rows[0].category, 'Cafe');
+    assert.equal(root.rows[0].conflicts.filter((item) => item.type === 'category' && item.existing === 'Cafe' && item.incoming === 'Restaurant').length, 1);
+    assert.equal(root.rows[0].address, '1 Rue Late');
+    const links = await pool.query(
+      `SELECT bw.business_id, w.observation_count
+       FROM deduplication.business_websites bw
+       JOIN deduplication.websites w ON w.website_id = bw.website_id
+       WHERE w.normalized_url = $1`,
+      ['https://late-enrichment.example/contact']
+    );
+    assert.equal(links.rows.length, 2);
+    assert.equal(Number(links.rows[0].observation_count), 2);
+    const otherBusinessId = (await pool.query(
+      `SELECT business_id FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [other.businessId]
+    )).rows[0].business_id;
+    const activeRoots = await pool.query(
+      `SELECT business_id FROM deduplication.businesses
+       WHERE business_id = ANY($1::uuid[]) AND status = 'active'`,
+      [[lateBusinessId, childBusinessId, otherBusinessId]]
+    );
+    assert.equal(activeRoots.rows.length, 2);
+    const decisions = await pool.query(
+      `SELECT COUNT(*)::int AS total FROM deduplication.merge_decisions
+       WHERE action = 'merge' AND (target_business_id = $1 OR merged_business_id = $1)`,
+      [lateBusinessId]
+    );
+    assert.equal(decisions.rows[0].total, 1);
+
+    const repeated = await runJob({ service, repository, fixture, mode: 'incremental' });
+    assert.equal(repeated.status, 'completed');
+    assert.equal(repeated.metrics.processed, 0);
+    const counts = await pool.query(
+      `SELECT b.observation_count AS businesses, w.observation_count AS websites, b.updated_at
+       FROM deduplication.businesses b
+       JOIN deduplication.business_websites bw ON bw.business_id = b.business_id
+       JOIN deduplication.websites w ON w.website_id = bw.website_id
+       WHERE b.business_id = $1`,
+      [lateBusinessId]
+    );
+    assert.equal(Number(counts.rows[0].businesses), mergedCount);
+    assert.equal(Number(counts.rows[0].websites), 2);
+    assert.equal(new Date(counts.rows[0].updated_at).toISOString(), new Date(root.rows[0].updated_at).toISOString());
+
+    const jobId = randomUUID();
+    fixture.jobIds.push(jobId);
+    await pool.query(
+      `UPDATE maps_worker.businesses
+       SET raw_details = COALESCE(raw_details, '{}'::jsonb) || '{"detailEnrichment":{"status":"website_found","retry":1}}'::jsonb
+       WHERE business_id = $1`,
+      [late.businessId]
+    );
+    const refreshJob = await repository.createJob({
+      jobId, mode: 'incremental', filters: { planId: fixture.planId }, batchSize: 10
+    });
+    const stale = await repository.claimSourceBatch(refreshJob.job);
+    const sourceRow = stale.find((row) => row.business_id === late.businessId);
+    assert.ok(sourceRow);
+    const normalized = normalizeSourceRow(sourceRow);
+    await Promise.all([
+      repository.ingestSourceRow(sourceRow, normalized, jobId, DEFAULT_THRESHOLDS),
+      repository.ingestSourceRow(sourceRow, normalized, jobId, DEFAULT_THRESHOLDS)
+    ]);
+    const concurrent = await pool.query(
+      `SELECT b.observation_count AS businesses, w.observation_count AS websites,
+              (SELECT COUNT(*)::int FROM deduplication.source_observations WHERE source_business_id = $2) AS observations
+       FROM deduplication.businesses b
+       JOIN deduplication.business_websites bw ON bw.business_id = b.business_id
+       JOIN deduplication.websites w ON w.website_id = bw.website_id
+       WHERE b.business_id = $1`,
+      [lateBusinessId, late.businessId]
+    );
+    assert.equal(Number(concurrent.rows[0].businesses), mergedCount);
+    assert.equal(Number(concurrent.rows[0].websites), 2);
+    assert.equal(concurrent.rows[0].observations, 1);
+    const categoryAfter = await pool.query(
+      `SELECT category, conflicts FROM deduplication.businesses WHERE business_id = $1`,
+      [lateBusinessId]
+    );
+    assert.equal(categoryAfter.rows[0].category, 'Cafe');
+    assert.equal(categoryAfter.rows[0].conflicts.filter((item) => item.type === 'category').length, 1);
+  } finally {
+    await fixture.cleanup();
+    await pool.end();
+  }
+});
+
+test('incremental eligibility converges across batches without hiding a later website', { skip }, async () => {
+  const { pool, repository, fixture, service } = await setup('converge');
+  try {
+    const noop = await fixture.addObservation({
+      companyName: 'Snapshot Noop',
+      website: null,
+      address: '1 Main Street',
+      category: 'Cafe',
+      latitude: 31.63,
+      longitude: -8.01
+    });
+    const unicode = await fixture.addObservation({
+      companyName: 'Unicode Cafe',
+      website: null,
+      address: '1 Main Street',
+      category: 'Cafe',
+      latitude: 31.63,
+      longitude: -8.01
+    });
+    const later = await fixture.addObservation({
+      companyName: 'Later Website',
+      website: null,
+      address: null,
+      category: 'Cafe',
+      latitude: 31.7,
+      longitude: -8.1
+    });
+    const initial = await runJob({ service, repository, fixture, mode: 'backfill' });
+    assert.equal(initial.status, 'completed');
+    const beforeIds = await pool.query(
+      `SELECT source_business_id, observation_id, business_id
+       FROM deduplication.source_observations
+       WHERE source_business_id = ANY($1::uuid[])`,
+      [[noop.businessId, unicode.businessId, later.businessId]]
+    );
+    assert.equal(beforeIds.rows.length, 3);
+
+    const unicodeAddress = `Caf${String.fromCharCode(0x00e9)}${String.fromCharCode(1)}  Street`;
+    await pool.query(
+      `UPDATE maps_worker.businesses
+       SET raw_details = COALESCE(raw_details, '{}'::jsonb) || '{"detailEnrichment":{"status":"website_absent"}}'::jsonb
+       WHERE business_id = $1`,
+      [noop.businessId]
+    );
+    await pool.query(
+      `UPDATE maps_worker.businesses SET address = $2 WHERE business_id = $1`,
+      [unicode.businessId, unicodeAddress]
+    );
+    await pool.query(
+      `UPDATE maps_worker.businesses SET website = $2 WHERE business_id = $1`,
+      [later.businessId, 'https://later-sync.example/contact']
+    );
+
+    const first = await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 });
+    assert.equal(first.status, 'completed');
+    assert.equal(first.metrics.processed, 3);
+    assert.equal(first.metrics.skipped, 1);
+    assert.equal(first.metrics.outcomes.observation_enriched, 2);
+    assert.equal(first.metrics.websiteLinksCreated, 1);
+    const afterIds = await pool.query(
+      `SELECT source_business_id, observation_id, business_id, raw_payload->'eligibilitySnapshot' AS snapshot
+       FROM deduplication.source_observations
+       WHERE source_business_id = ANY($1::uuid[])`,
+      [[noop.businessId, unicode.businessId, later.businessId]]
+    );
+    for (const before of beforeIds.rows) {
+      const after = afterIds.rows.find((row) => row.source_business_id === before.source_business_id);
+      assert.equal(after.observation_id, before.observation_id);
+      assert.equal(after.business_id, before.business_id);
+    }
+    const unicodeBusinessId = beforeIds.rows.find((row) => row.source_business_id === unicode.businessId).business_id;
+    const canonical = await pool.query(
+      `SELECT address, conflicts FROM deduplication.businesses WHERE business_id = $1`,
+      [unicodeBusinessId]
+    );
+    assert.equal(canonical.rows[0].address, '1 Main Street');
+    assert.equal(canonical.rows[0].conflicts.filter((item) => item.type === 'address').length, 1);
+    const unicodeSnapshot = afterIds.rows.find((row) => row.source_business_id === unicode.businessId).snapshot;
+    assert.equal(unicodeSnapshot.address, unicodeAddress);
+    const quiet = await repository.claimSourceBatch({
+      mode: 'incremental', batch_size: 1, filters: { planId: fixture.planId }, checkpoint: {}
+    });
+    assert.equal(quiet.length, 0);
+
+    const second = await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 });
+    assert.equal(second.status, 'completed');
+    assert.equal(second.metrics.processed, 0);
+
+    const websiteCountBefore = Number((await pool.query(
+      `SELECT observation_count FROM deduplication.websites WHERE normalized_url = $1`,
+      ['https://later-sync.example/contact']
+    )).rows[0].observation_count);
+    await pool.query(
+      `UPDATE maps_worker.businesses SET website = $2 WHERE business_id = $1`,
+      [later.businessId, 'https://www.later-sync.example/contact?utm_source=map']
+    );
+    const rawWebsite = await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 });
+    assert.equal(rawWebsite.status, 'completed');
+    assert.equal(rawWebsite.metrics.processed, 1);
+    assert.equal(rawWebsite.metrics.skipped, 1);
+    assert.equal(rawWebsite.metrics.websiteLinksCreated, 0);
+    const websiteCountAfter = Number((await pool.query(
+      `SELECT observation_count FROM deduplication.websites WHERE normalized_url = $1`,
+      ['https://later-sync.example/contact']
+    )).rows[0].observation_count);
+    assert.equal(websiteCountAfter, websiteCountBefore);
+    assert.equal((await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 })).metrics.processed, 0);
+
+    const child = await fixture.addObservation({
+      listingId: `converge-child-${randomUUID()}`,
+      companyName: 'Unicode Annex',
+      website: null,
+      address: null,
+      category: 'Cafe',
+      latitude: 31.63,
+      longitude: -8.01
+    });
+    const childJob = await runJob({ service, repository, fixture, mode: 'backfill', batchSize: 1 });
+    assert.equal(childJob.status, 'completed');
+    const childObservation = (await pool.query(
+      `SELECT observation_id, business_id FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [child.businessId]
+    )).rows[0];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const merge = await repository.mergeClusters(
+        client, childJob.job_id, unicodeBusinessId, childObservation.business_id,
+        { score: 1, reason: 'test_merge', evidence: { rule: 'TEST_FORCED' } },
+        DEFAULT_THRESHOLDS
+      );
+      await client.query('COMMIT');
+      assert.equal(merge.merged, true);
+    } finally {
+      client.release();
+    }
+    await pool.query(
+      `UPDATE deduplication.businesses SET source_coverage_ids = '[]'::jsonb WHERE business_id = $1`,
+      [unicodeBusinessId]
+    );
+    const provenance = await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 });
+    assert.equal(provenance.status, 'completed');
+    assert.ok(provenance.metrics.processed >= 1);
+    const restored = await pool.query(
+      `SELECT source_coverage_ids FROM deduplication.businesses WHERE business_id = $1`,
+      [unicodeBusinessId]
+    );
+    assert.ok(restored.rows[0].source_coverage_ids.includes(fixture.coverageId));
+    const childAfter = await pool.query(
+      `SELECT observation_id, business_id FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [child.businessId]
+    );
+    assert.equal(childAfter.rows[0].observation_id, childObservation.observation_id);
+    assert.equal(childAfter.rows[0].business_id, childObservation.business_id);
+    assert.equal((await runJob({ service, repository, fixture, mode: 'incremental', batchSize: 1 })).metrics.processed, 0);
+
+    await pool.query(
+      `UPDATE maps_worker.businesses
+       SET raw_details = COALESCE(raw_details, '{}'::jsonb) || '{"detailEnrichment":{"status":"website_found","pass":2}}'::jsonb
+       WHERE business_id = $1`,
+      [later.businessId]
+    );
+    const claimed = await repository.claimSourceBatch({
+      mode: 'incremental', batch_size: 1, filters: { planId: fixture.planId }, checkpoint: {
+        createdAt: '2999-01-01T00:00:00.000Z', businessId: 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+      }
+    });
+    const sourceRow = claimed.find((row) => row.business_id === later.businessId);
+    assert.ok(sourceRow);
+    const normalized = normalizeSourceRow(sourceRow);
+    const jobId = randomUUID();
+    fixture.jobIds.push(jobId);
+    await Promise.all([
+      repository.ingestSourceRow(sourceRow, normalized, jobId, DEFAULT_THRESHOLDS),
+      repository.ingestSourceRow(sourceRow, normalized, jobId, DEFAULT_THRESHOLDS)
+    ]);
+    const concurrent = await pool.query(
+      `SELECT COUNT(*)::int AS observations
+       FROM deduplication.source_observations WHERE source_business_id = $1`,
+      [later.businessId]
+    );
+    assert.equal(concurrent.rows[0].observations, 1);
+    assert.equal(Number((await pool.query(
+      `SELECT observation_count FROM deduplication.websites WHERE normalized_url = $1`,
+      ['https://later-sync.example/contact']
+    )).rows[0].observation_count), websiteCountBefore);
+    assert.equal((await repository.claimSourceBatch({
+      mode: 'incremental', batch_size: 1, filters: { planId: fixture.planId }, checkpoint: {}
+    })).length, 0);
+  } finally {
+    await fixture.cleanup();
+    await pool.end();
+  }
+});

@@ -42,7 +42,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
     return true;
   }
 
-  async function reconcile({ now: nowInput = clock.now(), copilotId = null } = {}) {
+  async function reconcile({ now: nowInput = clock.now(), copilotId = null, skipCopilots = null } = {}) {
     const now = nowInput instanceof Date ? nowInput : new Date(nowInput);
     const leases = await repository.listActiveLeases();
     const leaseByCopilot = new Map(leases.map((lease) => [lease.copilotId, lease]));
@@ -59,7 +59,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
     for (const status of ['running', 'draining', 'pausing']) {
       const copilots = await allWithStatus(status);
       for (const copilot of copilots) {
-        if (copilotId && copilot.copilotId !== copilotId) continue;
+        if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;
         if (leaseByCopilot.has(copilot.copilotId)) continue;
         const coverage = await repository.getStage(copilot.copilotId, 'coverage');
         if (['running', 'draining'].includes(status) &&
@@ -147,7 +147,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
     // restarts and reconciliation.
     const paused = await allWithStatus('paused');
     for (const copilot of paused) {
-      if (copilotId && copilot.copilotId !== copilotId) continue;
+      if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;
       if (copilot.userPaused || copilot.cancelRequested) continue;
       if (await enqueueMissing(copilot, queued, now, 'requeued scheduler-paused Copilot')) {
         result.requeued += 1;
@@ -157,7 +157,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
     for (const status of ['queued', 'waiting_for_resources', 'draining']) {
       const copilots = await allWithStatus(status);
       for (const copilot of copilots) {
-        if (copilotId && copilot.copilotId !== copilotId) continue;
+        if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;
         if (copilot.userPaused || copilot.cancelRequested) continue;
         if (await enqueueMissing(copilot, queued, now, `requeued ${status} Copilot`)) {
           result.requeued += 1;
@@ -167,7 +167,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
 
     const retrying = await allWithStatus('retrying');
     for (const copilot of retrying) {
-      if (copilotId && copilot.copilotId !== copilotId) continue;
+      if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;
       if (copilot.userPaused || copilot.cancelRequested) continue;
       // Keep retrying Copilots in the persistent queue so their fairness
       // position survives restarts; the scheduler gates eligibility on

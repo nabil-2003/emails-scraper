@@ -1,6 +1,8 @@
 'use strict';
 
-const { replenishWebsites } = require('./website-workers');
+const { replenishWebsites, FairWebsiteSlots } = require('./website-workers');
+const { socialProfileScope, socialPageInScope } = require('./social-scope');
+const { isUnicodeDataError } = require('./unicode');
 const { randomUUID, createHash } = require('node:crypto');
 const { SsrfGuard } = require('./security');
 const { HttpFetcher } = require('./fetcher');
@@ -96,8 +98,7 @@ class ExtractionService {
       clock
     });
     this.websiteConcurrency = Math.max(1, config.httpConcurrency);
-    this.websiteSlots = new Semaphore(this.websiteConcurrency);
-    this.jobSlot = new Semaphore(Math.max(maxConcurrentJobs, this.websiteConcurrency));
+    this.websiteSlots = new FairWebsiteSlots(this.websiteConcurrency);
     this.jobLoops = new Map();
     this.jobControls = new Map();
     this.leaseSeconds = 120;
@@ -109,7 +110,9 @@ class ExtractionService {
       jobsFailed: 0,
       pagesFetchedHttp: 0,
       pagesFetchedBrowser: 0,
-      cacheHits: 0
+      cacheHits: 0,
+      cooperativeYields: 0,
+      socialPagesSkipped: 0
     };
   }
 
@@ -310,18 +313,10 @@ class ExtractionService {
   }
 
   async runJob(jobId) {
-    const releaseSlot = await this.jobSlot.acquire();
     const control = this.getControl(jobId);
     control.paused = false;
     control.abort = new AbortController();
     control.startedAt = this.clock();
-    let slotReleased = false;
-    const release = () => {
-      if (!slotReleased) {
-        slotReleased = true;
-        releaseSlot();
-      }
-    };
     try {
       while (!this.stopping) {
         const job = await this.repository.markJobRunning(jobId);
@@ -360,7 +355,6 @@ class ExtractionService {
     } finally {
       control.paused = false;
       this.jobControls.delete(jobId);
-      release();
     }
   }
 
@@ -402,7 +396,10 @@ class ExtractionService {
           await this.repository.reclaimExpiredTasks(jobId);
           return this.repository.claimWebsiteTasks(jobId, slots, this.config.workerId, this.leaseSeconds);
         },
-        acquireSlot: () => this.websiteSlots.tryAcquire(),
+        acquireSlot: async () => {
+          if (stopped() || !(await this.repository.countEligibleWebsiteTasks(jobId))) return null;
+          return this.websiteSlots.acquire(jobId, control.abort.signal);
+        },
         process: async task => {
           await this.processWebsiteTask(job, task, control);
           await this.persistJobProgress(jobId, control);
@@ -432,7 +429,9 @@ class ExtractionService {
       websiteWorkerCapacity: this.websiteConcurrency, activeValidations: control?.activeValidations || 0,
       pendingWebsiteTasks: Number(live.websites_pending || 0), deferredWebsiteTasks: Number(live.websites_deferred || 0),
       websitesPerMinute: (Number(live.websites_completed || 0) + Number(live.websites_failed || 0) +
-        Number(live.websites_skipped || 0)) * 60000 / elapsed };
+        Number(live.websites_skipped || 0)) * 60000 / elapsed,
+      cooperativeYields: this.stats.cooperativeYields,
+      socialPagesSkipped: this.stats.socialPagesSkipped };
   }
 
   async persistJobProgress(jobId, control) {
@@ -453,6 +452,93 @@ class ExtractionService {
     } catch (error) {
       this.logger?.warn?.({ jobId, err: error }, 'Failed to persist job progress');
     }
+  }
+
+  acceptDiscoveredLink(websiteTask, link) {
+    if (!link?.url) return false;
+    const scope = socialProfileScope(websiteTask?.normalized_url);
+    if (!scope) return true;
+    return socialPageInScope(scope, link.url);
+  }
+
+  async otherWebsitesWaiting(jobId, taskId) {
+    try {
+      return (await this.repository.countEligibleWebsiteTasks(jobId, taskId)) > 0;
+    } catch (error) {
+      this.logger?.warn?.({ jobId, taskId, err: error }, 'Fair-share eligibility check failed');
+      return false;
+    }
+  }
+
+  async skipOutsideSocialProfile(job, task) {
+    const scope = socialProfileScope(task.normalized_url);
+    if (!scope) return 0;
+    const open = await this.repository.listOpenPageTasks(task.task_id);
+    const outside = open.filter((page) => !socialPageInScope(scope, page.normalized_url));
+    if (!outside.length) return 0;
+    const skipped = await this.repository.skipPageTasks(
+      outside.map((page) => page.page_task_id),
+      'outside_social_profile'
+    );
+    if (!skipped) return 0;
+    this.stats.socialPagesSkipped += skipped;
+    await this.repository.updateWebsiteTaskProgress(task.task_id, {
+      checkpoint: {
+        ...(task.checkpoint || {}),
+        socialScopeSkipped: skipped,
+        socialProfileUrl: task.normalized_url
+      },
+      workerId: this.config.workerId,
+      leaseGeneration: task.lease_generation
+    }).catch(() => {});
+    await this.repository.recordAnomaly(job.job_id, 'social_scope_skipped', {
+      skipped,
+      profileUrl: task.normalized_url,
+      registeredDomain: scope.registeredDomain
+    }, {
+      websiteId: task.website_id,
+      websiteTaskId: task.task_id
+    }).catch(() => {});
+    return skipped;
+  }
+
+  async enqueueDiscoveredLinks(job, websiteTask, pageTask, links) {
+    let discoveredCount = 0;
+    for (const link of links || []) {
+      if (!this.acceptDiscoveredLink(websiteTask, link)) continue;
+      const created = await this.repository.createPageTask({
+        jobId: job.job_id,
+        websiteTaskId: websiteTask.task_id,
+        websiteId: websiteTask.website_id,
+        url: link.url,
+        normalizedUrl: link.url,
+        parentUrl: pageTask.normalized_url,
+        depth: pageTask.depth + 1,
+        priority: link.priority,
+        pageKind: link.pageKind,
+        discoveryReason: link.reason,
+        anchorText: link.anchorText,
+        maxAttempts: this.config.maxAttempts
+      });
+      if (created?.inserted) discoveredCount += 1;
+    }
+    return discoveredCount;
+  }
+
+  async yieldWebsiteTask(task, checkpoint) {
+    const saved = await this.repository.updateWebsiteTaskProgress(task.task_id, {
+      checkpoint,
+      workerId: this.config.workerId,
+      leaseGeneration: task.lease_generation
+    });
+    if (!saved) return false;
+    const released = await this.repository.releaseWebsiteTask(task.task_id, {
+      decrementAttempt: true,
+      workerId: this.config.workerId,
+      leaseGeneration: task.lease_generation
+    });
+    if (released) this.stats.cooperativeYields += 1;
+    return released;
   }
 
   crawlFrontierOpen(counts = {}) {
@@ -486,6 +572,7 @@ class ExtractionService {
     const jobId = job.job_id;
     const baseMetrics = { ...(task.metrics || {}) };
     try {
+      await this.skipOutsideSocialProfile(job, task);
       while (!this.stopping) {
         if (control.paused || control.abort.signal.aborted) {
           await this.repository.releaseWebsiteTask(task.task_id, {
@@ -520,23 +607,39 @@ class ExtractionService {
           }
           break;
         }
+        if (!this.acceptDiscoveredLink(task, { url: pageTask.normalized_url })) {
+          await this.repository.failPageTask(pageTask.page_task_id, {
+            status: 'skipped',
+            failureReason: 'outside_social_profile',
+            workerId: this.config.workerId,
+            leaseGeneration: pageTask.lease_generation
+          });
+          continue;
+        }
         const outcome = await this.processPageTask(job, task, pageTask, control);
         if (outcome?.deferred) {
           const counts = await this.repository.getPageTaskCounts(task.task_id);
           const nextDue = await this.repository.getNextPageTaskDueAt(task.task_id);
-          const waitMs = nextDue ? Math.max(0, new Date(nextDue).getTime() - this.clock()) : 1000;
-          if (waitMs > 0) {
-            await this.deferWebsite(task, baseMetrics, counts, waitMs);
-            return;
-          }
+          const waitMs = nextDue
+            ? Math.max(0, new Date(nextDue).getTime() - this.clock())
+            : (outcome.retryAfterMs || 1000);
+          await this.deferWebsite(task, baseMetrics, counts, waitMs);
+          return;
         }
         const counts = await this.repository.getPageTaskCounts(task.task_id);
+        const checkpoint = {
+          ...(task.checkpoint || {}),
+          lastPageTaskId: pageTask.page_task_id,
+          lastUrl: pageTask.normalized_url,
+          lastPageStatus: counts.pending > 0 ? 'in_progress' : 'drained'
+        };
+        const shareSlot = !outcome?.deferred && await this.otherWebsitesWaiting(jobId, task.task_id);
+        if (shareSlot) {
+          checkpoint.yieldedAt = new Date(this.clock()).toISOString();
+          checkpoint.yieldReason = 'fair_share';
+        }
         await this.repository.updateWebsiteTaskProgress(task.task_id, {
-          checkpoint: {
-            lastPageTaskId: pageTask.page_task_id,
-            lastUrl: pageTask.normalized_url,
-            lastPageStatus: counts.pending > 0 ? 'in_progress' : 'drained'
-          },
+          checkpoint,
           metrics: { ...baseMetrics, pages: counts },
           pagesDiscovered: counts.total,
           pagesCompleted: counts.completed,
@@ -545,6 +648,10 @@ class ExtractionService {
           workerId: this.config.workerId,
           leaseGeneration: task.lease_generation
         });
+        if (shareSlot) {
+          await this.yieldWebsiteTask(task, checkpoint);
+          return;
+        }
       }
       if (this.stopping) {
         await this.repository.releaseWebsiteTask(task.task_id, {
@@ -555,13 +662,16 @@ class ExtractionService {
       await this.finishWebsiteTask(job, task, baseMetrics);
     } catch (error) {
       this.logger?.error?.({ jobId, websiteId: task.website_id, err: error }, 'Website task failed unexpectedly');
-      await this.repository.recordAnomaly(jobId, 'website_task_error', {
-        message: error.message,
-        stack: error.stack?.slice(0, 1000)
-      }, {
-        websiteId: task.website_id,
-        websiteTaskId: task.task_id
-      }).catch(() => {});
+      const recordAnomaly = this.repository.recordAnomaly;
+      if (typeof recordAnomaly === 'function') {
+        await recordAnomaly.call(this.repository, jobId, 'website_task_error', {
+          message: error.message,
+          stack: error.stack?.slice(0, 1000)
+        }, {
+          websiteId: task.website_id,
+          websiteTaskId: task.task_id
+        }).catch(() => {});
+      }
       await this.repository.completeWebsiteTask(task.task_id, {
         status: 'failed',
         terminationReason: 'internal_error',
@@ -660,14 +770,101 @@ class ExtractionService {
     });
   }
 
+  async maybeRenderWithBrowser({
+    job, websiteTask, pageTask, control, hostname, extractOptions, refs,
+    result, extraction, fetchMethod, isJsRendered, browserFallbackPending
+  }) {
+    const shouldTry = !isJsRendered && (browserFallbackPending || (
+      fetchMethod === 'http' && this.config.browserFallback && needsBrowserFallback({
+        html: result.html,
+        status: result.status,
+        occurrences: extraction.occurrences,
+        links: extraction.links,
+        metadata: extraction.metadata
+      })
+    ));
+    if (!shouldTry) return { result, extraction, fetchMethod, isJsRendered };
+    const browserResult = await this.fetchWithBrowser(pageTask.normalized_url, hostname, control);
+    if (control.paused || control.abort.signal.aborted || browserResult?.aborted) {
+      await this.repository.releasePageTask(pageTask.page_task_id, {
+        decrementAttempt: true, workerId: this.config.workerId, leaseGeneration: pageTask.lease_generation
+      });
+      return { aborted: true };
+    }
+    if (browserResult?.deferred) {
+      const delayMs = browserResult.retryAfterMs || 1000;
+      const nextAttemptAt = new Date(this.clock() + delayMs).toISOString();
+      if (browserResult.reason === 'browser_busy') {
+        await this.writeCacheSuccess({
+          pageTask,
+          result,
+          extraction,
+          pageKind: pageTask.page_kind || 'other',
+          fetchMethod: 'http'
+        }).catch(() => {});
+        await this.repository.releasePageTask(pageTask.page_task_id, {
+          decrementAttempt: true,
+          workerId: this.config.workerId,
+          leaseGeneration: pageTask.lease_generation,
+          nextAttemptAt,
+          metadata: { browserFallbackPending: true, retryDelayMs: delayMs, deferred: true }
+        });
+        return { deferred: true, retryAfterMs: delayMs };
+      }
+      await this.repository.failPageTask(pageTask.page_task_id, {
+        status: 'pending',
+        failureReason: 'domain_backoff',
+        nextAttemptAt,
+        metadata: { retryDelayMs: delayMs, deferred: true, browserFallbackPending: true },
+        workerId: this.config.workerId,
+        leaseGeneration: pageTask.lease_generation
+      });
+      return { deferred: true, retryAfterMs: delayMs };
+    }
+    if (browserResult?.ok) {
+      const browserExtraction = extractPage(browserResult.html, browserResult.finalUrl, {
+        ...extractOptions,
+        rendered: true
+      });
+      const addsValue = browserExtraction.occurrences.length > extraction.occurrences.length ||
+        browserExtraction.links.length > extraction.links.length ||
+        browserExtraction.metadata.visibleTextLength > extraction.metadata.visibleTextLength + 100;
+      if (addsValue) {
+        result = {
+          ...result,
+          finalUrl: browserResult.finalUrl || result.finalUrl,
+          redirectChain: browserResult.redirectChain || result.redirectChain,
+          contentType: result.contentType || 'text/html',
+          html: browserResult.html,
+          bytes: browserResult.html?.length ?? result.bytes,
+          fetchMethod: 'browser'
+        };
+        extraction = browserExtraction;
+        fetchMethod = 'browser';
+        isJsRendered = true;
+      }
+    } else if (browserResult?.restricted) {
+      await this.repository.recordAnomaly(job.job_id, 'browser_restricted', {
+        reason: browserResult.restrictionReason || browserResult.errorReason,
+        status: browserResult.status,
+        url: pageTask.normalized_url
+      }, refs);
+    }
+    return { result, extraction, fetchMethod, isJsRendered };
+  }
+
   async fetchWithBrowser(url, hostname, control) {
+    if (control?.abort?.signal?.aborted) return { aborted: true };
     const reserved = this.reserveDomain(hostname, control.abort.signal);
     if (!reserved?.release) return { deferred: true, retryAfterMs: reserved?.delayMs || 1000 };
     const releaseDomain = reserved.release;
+    const releaseBrowser = this.browserPool.tryAcquire();
+    if (!releaseBrowser) {
+      releaseDomain();
+      return { deferred: true, retryAfterMs: 250, reason: 'browser_busy' };
+    }
     try {
-      const result = await this.browserPool.run(() =>
-        this.browserManager.fetchPage(url, { signal: control.abort.signal })
-      );
+      const result = await this.browserManager.fetchPage(url, { signal: control.abort.signal });
       if (result?.ok) {
         this.stats.pagesFetchedBrowser += 1;
         this.domainScheduler.recordSuccess(hostname);
@@ -685,6 +882,7 @@ class ExtractionService {
         temporary: true
       };
     } finally {
+      releaseBrowser();
       releaseDomain();
     }
   }
@@ -720,6 +918,8 @@ class ExtractionService {
     let cacheHit = false;
     let fetchMethod = null;
     let isJsRendered = false;
+    const pageMeta = pageTask.metadata && typeof pageTask.metadata === 'object' ? pageTask.metadata : {};
+    let browserFallbackPending = pageMeta.browserFallbackPending === true;
 
     const cacheEnabled = this.config.cacheFreshnessHours > 0 && !control.refresh;
     if (cacheEnabled) {
@@ -735,9 +935,7 @@ class ExtractionService {
             });
           }
           if (extraction) {
-            cacheHit = true;
-            fetchMethod = 'cache';
-            isJsRendered = cached.fetch_method === 'browser';
+            const cachedBrowser = cached.fetch_method === 'browser';
             result = {
               ok: true,
               status: cached.http_status,
@@ -747,7 +945,16 @@ class ExtractionService {
               bytes: cached.html_bytes,
               html: cached.html || null
             };
-            this.stats.cacheHits += 1;
+            if (browserFallbackPending && !cachedBrowser) {
+              fetchMethod = 'http';
+              isJsRendered = false;
+            } else {
+              browserFallbackPending = false;
+              cacheHit = true;
+              fetchMethod = 'cache';
+              isJsRendered = cachedBrowser;
+              this.stats.cacheHits += 1;
+            }
           }
         }
       } catch (error) {
@@ -813,63 +1020,19 @@ class ExtractionService {
         rendered: false
       });
       this.domainScheduler.recordSuccess(hostname);
+    }
 
-      if (this.config.browserFallback && needsBrowserFallback({
-        html: httpResult.html,
-        status: httpResult.status,
-        occurrences: extraction.occurrences,
-        links: extraction.links,
-        metadata: extraction.metadata
-      })) {
-        const browserResult = await this.fetchWithBrowser(pageTask.normalized_url, hostname, control);
-        if (control.paused || control.abort.signal.aborted) {
-          await this.repository.releasePageTask(pageTask.page_task_id, {
-          decrementAttempt: true, workerId: this.config.workerId, leaseGeneration: pageTask.lease_generation
-        });
-          return;
-        }
-        if (browserResult?.deferred) {
-          const delayMs = browserResult.retryAfterMs || 1000;
-          await this.repository.failPageTask(pageTask.page_task_id, {
-            status: 'pending',
-            failureReason: 'domain_backoff',
-            nextAttemptAt: new Date(this.clock() + delayMs).toISOString(),
-            metadata: { retryDelayMs: delayMs, deferred: true },
-            workerId: this.config.workerId,
-            leaseGeneration: pageTask.lease_generation
-          });
-          return { deferred: true };
-        }
-        if (browserResult?.ok) {
-          const browserExtraction = extractPage(browserResult.html, browserResult.finalUrl, {
-            ...extractOptions,
-            rendered: true
-          });
-          const addsValue = browserExtraction.occurrences.length > extraction.occurrences.length ||
-            browserExtraction.links.length > extraction.links.length ||
-            browserExtraction.metadata.visibleTextLength > extraction.metadata.visibleTextLength + 100;
-          if (addsValue) {
-            result = {
-              ...httpResult,
-              finalUrl: browserResult.finalUrl || httpResult.finalUrl,
-              redirectChain: browserResult.redirectChain || httpResult.redirectChain,
-              contentType: httpResult.contentType || 'text/html',
-              html: browserResult.html,
-              bytes: browserResult.html?.length ?? httpResult.bytes,
-              fetchMethod: 'browser'
-            };
-            extraction = browserExtraction;
-            fetchMethod = 'browser';
-            isJsRendered = true;
-          }
-        } else if (browserResult?.restricted) {
-          await this.repository.recordAnomaly(jobId, 'browser_restricted', {
-            reason: browserResult.restrictionReason || browserResult.errorReason,
-            status: browserResult.status,
-            url: pageTask.normalized_url
-          }, refs);
-        }
-      }
+    if (extraction && result) {
+      const rendered = await this.maybeRenderWithBrowser({
+        job, websiteTask, pageTask, control, hostname, extractOptions, refs,
+        result, extraction, fetchMethod, isJsRendered, browserFallbackPending
+      });
+      if (rendered.aborted) return;
+      if (rendered.deferred) return rendered;
+      result = rendered.result;
+      extraction = rendered.extraction;
+      fetchMethod = rendered.fetchMethod;
+      isJsRendered = rendered.isJsRendered;
     }
 
     const finalUrlInfo = normalizePageUrl(result.finalUrl) || urlInfo;
@@ -906,24 +1069,7 @@ class ExtractionService {
       extraction
     });
 
-    let discoveredCount = 0;
-    for (const link of extraction.links || []) {
-      const created = await this.repository.createPageTask({
-        jobId,
-        websiteTaskId: websiteTask.task_id,
-        websiteId: websiteTask.website_id,
-        url: link.url,
-        normalizedUrl: link.url,
-        parentUrl: pageTask.normalized_url,
-        depth: pageTask.depth + 1,
-        priority: link.priority,
-        pageKind: link.pageKind,
-        discoveryReason: link.reason,
-        anchorText: link.anchorText,
-        maxAttempts: this.config.maxAttempts
-      });
-      if (created?.inserted) discoveredCount += 1;
-    }
+    const discoveredCount = await this.enqueueDiscoveredLinks(job, websiteTask, pageTask, extraction.links);
 
     const elapsedMs = this.clock() - started;
     const metadata = {
@@ -1146,21 +1292,37 @@ class ExtractionService {
 
       let insertedObservations = 0;
       for (const occurrence of occurrences) {
-        const inserted = await this.repository.insertObservation({
-          emailId: emailRow.email_id,
-          jobId: job.job_id,
-          websiteId: websiteTask.website_id,
-          websiteTaskId: websiteTask.task_id,
-          pageTaskId: pageTask.page_task_id,
-          sourceUrl,
-          pageFinalUrl,
-          pageKind,
-          originalValue: occurrence.originalValue,
-          extractionMethod: occurrence.extractionMethod,
-          fetchMethod,
-          context: occurrence.context || {}
-        });
-        if (inserted) insertedObservations += 1;
+        try {
+          const inserted = await this.repository.insertObservation({
+            emailId: emailRow.email_id,
+            jobId: job.job_id,
+            websiteId: websiteTask.website_id,
+            websiteTaskId: websiteTask.task_id,
+            pageTaskId: pageTask.page_task_id,
+            sourceUrl,
+            pageFinalUrl,
+            pageKind,
+            originalValue: occurrence.originalValue,
+            extractionMethod: occurrence.extractionMethod,
+            fetchMethod,
+            context: occurrence.context || {}
+          });
+          if (inserted) insertedObservations += 1;
+        } catch (error) {
+          if (!isUnicodeDataError(error)) throw error;
+          const recordAnomaly = this.repository.recordAnomaly;
+          if (typeof recordAnomaly === 'function') {
+            await recordAnomaly.call(this.repository, job.job_id, 'observation_unicode', {
+              message: error.message,
+              extractionMethod: occurrence.extractionMethod
+            }, {
+              websiteId: websiteTask.website_id,
+              websiteTaskId: websiteTask.task_id,
+              pageTaskId: pageTask.page_task_id,
+              emailId: emailRow.email_id
+            }).catch(() => {});
+          }
+        }
       }
 
       const emailInfo = {

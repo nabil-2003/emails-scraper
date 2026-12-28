@@ -8,6 +8,7 @@ const { MapsWorkerRepository, runMigrations } = require('./repository');
 const { createPlannerClient } = require('./planner-client');
 const { BrowserManager } = require('./browser');
 const { createWorkerService } = require('./service');
+const { createDetailWorker } = require('./detail-worker');
 const { createApp } = require('./app');
 
 async function main() {
@@ -26,12 +27,14 @@ async function main() {
     const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
     const planner = createPlannerClient(config);
     const browserManager = new BrowserManager(config, chromium);
+    const detailWorker = createDetailWorker({ repository, browserManager, config, logger });
     service = createWorkerService({
       repository,
       planner,
       browserManager,
       config,
-      logger
+      logger,
+      detailWorker
     });
     await service.initialize();
     app = createApp({ repository, planner, service });

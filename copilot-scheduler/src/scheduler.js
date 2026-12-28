@@ -37,7 +37,8 @@ function ms(value) {
 }
 
 function createScheduler({
-  repository, resourceManager, config, clock, ownerId, logger = null
+  repository, resourceManager, config, clock, ownerId, logger = null,
+  isCopilotBusy = () => false, reserveCopilot = () => true, releaseCopilot = () => {}
 }) {
   const leaderToken = randomUUID();
   const leaderLeaseMs = config.leaderLeaseMs || Math.max(30000, config.leaseMs * 2);
@@ -56,21 +57,43 @@ function createScheduler({
   }
 
   async function acquireSlotFor(copilot, slotKey, now, reason) {
-    const leaseId = randomUUID();
-    const acquired = await repository.acquireLease({
-      leaseId,
-      slotKey,
-      copilotId: copilot.copilotId,
+    if (!reserveCopilot(copilot.copilotId)) return null;
+    try {
+      const leaseId = randomUUID();
+      const acquired = await repository.acquireLease({
+        leaseId,
+        slotKey,
+        copilotId: copilot.copilotId,
+        ownerId,
+        resources: resourceManager.resourcesPerPipeline,
+        leaseMs: config.leaseMs,
+        quantumMs: config.quantumMs,
+        reason,
+        now
+      });
+      if (!acquired) return null;
+      await repository.incrementCounter('leases_acquired', 1, { now });
+      return { type: 'lease_acquired', copilotId: copilot.copilotId, leaseId, slotKey, reason };
+    } finally {
+      releaseCopilot(copilot.copilotId);
+    }
+  }
+
+  async function heartbeat(nowInput = clock.now()) {
+    const nowDate = nowInput instanceof Date ? nowInput : new Date(nowInput);
+    const result = await repository.renewHeartbeat({
+      name: 'copilot-scheduler',
       ownerId,
-      resources: resourceManager.resourcesPerPipeline,
+      token: leaderToken,
+      leaderLeaseMs,
       leaseMs: config.leaseMs,
-      quantumMs: config.quantumMs,
-      reason,
-      now
+      now: nowDate
     });
-    if (!acquired) return null;
-    await repository.incrementCounter('leases_acquired', 1, { now });
-    return { type: 'lease_acquired', copilotId: copilot.copilotId, leaseId, slotKey, reason };
+    return {
+      leader: Boolean(result?.leadershipRenewed),
+      leaderInfo: result?.leader || null,
+      renewedLeases: result?.renewedLeases || []
+    };
   }
 
   async function tick(now = clock.now()) {
@@ -93,7 +116,8 @@ function createScheduler({
         type: 'lease_expired_recovered',
         copilotId: recovered.lease.copilotId,
         leaseId: recovered.lease.leaseId,
-        target: recovered.target
+        target: recovered.target,
+        quarantined: Boolean(recovered.quarantined)
       });
     }
     if (expired.length) {
@@ -105,6 +129,7 @@ function createScheduler({
     // Renew the heartbeat of leases owned by this scheduler instance.
     for (const lease of leases) {
       if (!['active', 'releasing'].includes(lease.state) || lease.ownerId !== ownerId) continue;
+      if (ms(lease.leaseExpiresAt) <= nowDate.getTime()) continue;
       if (lease.state === 'active') {
         const coverage = await repository.getStage(lease.copilotId, 'coverage');
         const blocker = coverage?.metrics?.runtimeBlocker;
@@ -215,7 +240,8 @@ function createScheduler({
     );
     const activeCopilotIds = new Set(leases.map((lease) => lease.copilotId));
     let eligible = queue.filter((entry) =>
-      !activeCopilotIds.has(entry.copilotId) && isEligibleWaiting(entry.copilot, nowDate)
+      !activeCopilotIds.has(entry.copilotId) && !isCopilotBusy(entry.copilotId) &&
+      isEligibleWaiting(entry.copilot, nowDate)
     );
 
     const discoveryWaiting = [];
@@ -334,7 +360,13 @@ function createScheduler({
     };
   }
 
-  return { tick, isEligibleWaiting };
+  async function isLeader(now = clock.now()) {
+    const leader = await repository.getLeadership();
+    return leader?.ownerId === ownerId && leader.leaseToken === leaderToken &&
+      new Date(leader.expiresAt).getTime() > new Date(now).getTime();
+  }
+
+  return { tick, heartbeat, isLeader, isEligibleWaiting };
 }
 
 module.exports = { createScheduler, schedulingGroupOf, pickFairEligible };

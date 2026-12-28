@@ -23,6 +23,26 @@ test('recovery never interrupts another plan or bypasses a provider block', asyn
     planId: 'zone-plan' }), /COVERAGE_WORKER_BLOCKED/);
 });
 
+test('scheduled recovery waits when its lease was reassigned', async () => {
+  const calls = [];
+  const result = await ensureZoneWorker({ planId: 'casablanca',
+    authorized: async () => false,
+    api: async (_base, route) => { calls.push(route); return { active: false }; }
+  });
+  assert.equal(result.reason, 'SCHEDULER_LEASE_REQUIRED');
+  assert.deepEqual(calls, []);
+});
+
+test('subdivision continues when the plan still owns its lease', async () => {
+  const calls = [];
+  const result = await ensureZoneWorker({ planId: 'lisbon',
+    authorized: async () => true,
+    api: async (_base, route) => { calls.push(route); return { active: false }; }
+  });
+  assert.equal(result.resumed, true);
+  assert.deepEqual(calls, ['/worker/status', '/worker/start']);
+});
+
 test('a concurrent start conflict is deferred; dependency errors remain visible', async () => {
   const api = async (_base, route) => {
     if (route === '/worker/status') return { active: false };

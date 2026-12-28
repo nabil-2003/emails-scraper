@@ -38,7 +38,9 @@ function observationTime(normalized, sourceRow) {
   return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
-function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
+function applyObservationToBusiness(row, normalized, sourceRow, observationId, options = {}) {
+  const countObservation = options.countObservation !== false;
+  const dedupeConflicts = options.dedupeConflicts === true;
   const observedAt = observationTime(normalized, sourceRow);
   const incoming = {
     executionId: sourceRow.execution_id,
@@ -48,22 +50,37 @@ function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
     keywords: Array.isArray(normalized.sourceKeywords) ? normalized.sourceKeywords : []
   };
   const conflicts = Array.isArray(row.conflicts) ? [...row.conflicts] : [];
+  const addConflict = (entry) => {
+    if (!dedupeConflicts) {
+      conflicts.push(entry);
+      return;
+    }
+    const next = appendConflict(conflicts, entry);
+    conflicts.length = 0;
+    conflicts.push(...next);
+  };
   if (row.phone_primary && normalized.phoneNormalized && row.phone_primary !== normalized.phoneNormalized) {
-    conflicts.push({
+    addConflict({
       type: 'phone', existing: row.phone_primary, incoming: normalized.phoneNormalized,
       observationId, sourceBusinessId: sourceRow.business_id
     });
   }
   if (row.website_url_primary && normalized.websiteUrlNormalized && row.website_url_primary !== normalized.websiteUrlNormalized &&
       row.website_host_primary !== normalized.websiteHost) {
-    conflicts.push({
+    addConflict({
       type: 'website', existing: row.website_url_primary, incoming: normalized.websiteUrlNormalized,
       observationId, sourceBusinessId: sourceRow.business_id
     });
   }
   if (row.normalized_address && normalized.addressNormalized && row.normalized_address !== normalized.addressNormalized) {
-    conflicts.push({
+    addConflict({
       type: 'address', existing: row.normalized_address, incoming: normalized.addressNormalized,
+      observationId, sourceBusinessId: sourceRow.business_id
+    });
+  }
+  if (row.category && normalized.category && row.category !== normalized.category) {
+    addConflict({
+      type: 'category', existing: row.category, incoming: normalized.category,
       observationId, sourceBusinessId: sourceRow.business_id
     });
   }
@@ -86,7 +103,7 @@ function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
       { latitude: normalized.latitudeNormalized, longitude: normalized.longitudeNormalized }
     );
     if (distance !== null && distance > DEFAULT_THRESHOLDS.coordinateConflictMeters) {
-      conflicts.push({
+      addConflict({
         type: 'location', existing: `${row.latitude},${row.longitude}`,
         incoming: `${normalized.latitudeNormalized},${normalized.longitudeNormalized}`,
         distanceMeters: Number(distance.toFixed(2)), observationId, sourceBusinessId: sourceRow.business_id
@@ -94,10 +111,17 @@ function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
     }
   }
   const usePlaceId = normalized.placeIdReliable && (!row.place_id_reliable || !row.place_id_primary);
-  const alternateNames = appendAlternateName(
-    row.alternate_names, normalized.companyNameRaw, normalized.companyNameNormalized, observationId
+  const incomingIsCanonical = Boolean(
+    normalized.companyNameNormalized &&
+    normalized.companyNameNormalized === row.normalized_name &&
+    (normalized.companyNameRaw || null) === (row.canonical_name || null)
   );
-  if (normalized.companyNameNormalized && normalized.companyNameNormalized !== row.normalized_name) {
+  // The canonical name is not an alternate. Recording it again made every unchanged
+  // backfill replay look enriched and rewrote updated_at.
+  const alternateNames = incomingIsCanonical
+    ? (Array.isArray(row.alternate_names) ? [...row.alternate_names] : [])
+    : appendAlternateName(row.alternate_names, normalized.companyNameRaw, normalized.companyNameNormalized, observationId);
+  if (!incomingIsCanonical && normalized.companyNameNormalized && normalized.companyNameNormalized !== row.normalized_name) {
     if (!alternateNames.some((item) => item && item.normalized === row.normalized_name)) {
       alternateNames.push({ name: row.canonical_name, normalized: row.normalized_name, observationId: null });
     }
@@ -123,7 +147,7 @@ function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
     category: row.category || normalized.category,
     first_observed_at: row.first_observed_at ? (new Date(row.first_observed_at) <= new Date(observedAt) ? row.first_observed_at : observedAt) : observedAt,
     last_observed_at: row.last_observed_at ? (new Date(row.last_observed_at) >= new Date(observedAt) ? row.last_observed_at : observedAt) : observedAt,
-    observation_count: Number(row.observation_count || 0) + 1,
+    observation_count: Number(row.observation_count || 0) + (countObservation ? 1 : 0),
     source_execution_ids: uniqueAppend(row.source_execution_ids, [incoming.executionId]),
     source_plan_ids: uniqueAppend(row.source_plan_ids, [incoming.planId]),
     source_coverage_ids: uniqueAppend(row.source_coverage_ids, [incoming.coverageId]),
@@ -132,6 +156,161 @@ function applyObservationToBusiness(row, normalized, sourceRow, observationId) {
     conflicts
   };
 }
+
+function sameInstant(left, right) {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  const leftDate = new Date(left);
+  const rightDate = new Date(right);
+  if (Number.isNaN(leftDate.getTime()) || Number.isNaN(rightDate.getTime())) return left === right;
+  return leftDate.getTime() === rightDate.getTime();
+}
+
+function businessFieldsChanged(before, after) {
+  const scalar = [
+    'canonical_name', 'normalized_name', 'place_id_primary', 'place_id_reliable',
+    'country_code', 'city', 'normalized_city', 'address', 'normalized_address',
+    'latitude', 'longitude', 'coordinate_reliability', 'phone_primary',
+    'website_url_primary', 'website_host_primary', 'website_domain_primary', 'category'
+  ];
+  for (const field of scalar) {
+    if ((before[field] ?? null) !== (after[field] ?? null)) return true;
+  }
+  const lists = [
+    'source_execution_ids', 'source_plan_ids', 'source_coverage_ids', 'search_keywords',
+    'alternate_names', 'conflicts'
+  ];
+  for (const field of lists) {
+    if (JSON.stringify(before[field] || []) !== JSON.stringify(after[field] || [])) return true;
+  }
+  return !sameInstant(before.first_observed_at, after.first_observed_at) ||
+    !sameInstant(before.last_observed_at, after.last_observed_at);
+}
+
+function enrichBusinessFromObservation(row, normalized, sourceRow, observationId) {
+  const updated = applyObservationToBusiness(row, normalized, sourceRow, observationId, {
+    countObservation: false,
+    dedupeConflicts: true
+  });
+  return { row: updated, changed: businessFieldsChanged(row, updated) };
+}
+
+function jsonSame(left, right) {
+  return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+}
+
+function fieldsDiffer(before, after, fields) {
+  return fields.some((field) => !jsonSame(before?.[field] ?? null, after?.[field] ?? null));
+}
+
+const ENRICHMENT_FIELDS = [
+  'canonical_name', 'normalized_name', 'place_id_primary', 'place_id_reliable',
+  'country_code', 'city', 'normalized_city', 'address', 'normalized_address',
+  'latitude', 'longitude', 'coordinate_reliability', 'phone_primary',
+  'website_url_primary', 'website_host_primary', 'website_domain_primary', 'category',
+  'alternate_names', 'conflicts'
+];
+const PROVENANCE_FIELDS = [
+  'source_execution_ids', 'source_plan_ids', 'source_coverage_ids', 'search_keywords'
+];
+
+function enrichmentFieldsChanged(before, after) {
+  return fieldsDiffer(before, after, ENRICHMENT_FIELDS);
+}
+
+function provenanceFieldsChanged(before, after) {
+  return fieldsDiffer(before, after, PROVENANCE_FIELDS);
+}
+
+function sameText(left, right) {
+  const normalize = (value) => {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    return text || null;
+  };
+  return normalize(left) === normalize(right);
+}
+
+function sameJson(left, right) {
+  const stable = (value) => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value && typeof value === 'object') {
+      return Object.keys(value).sort().reduce((acc, key) => {
+        acc[key] = stable(value[key]);
+        return acc;
+      }, {});
+    }
+    return value ?? null;
+  };
+  return JSON.stringify(stable(left || {})) === JSON.stringify(stable(right || {}));
+}
+
+function observationSnapshotChanged(observation, normalized) {
+  if (!observation) return true;
+  return !sameText(observation.website_raw, normalized.websiteRaw) ||
+    !sameText(observation.website_url_normalized, normalized.websiteUrlNormalized) ||
+    !sameText(observation.website_host, normalized.websiteHost) ||
+    !sameText(observation.website_registered_domain, normalized.websiteRegisteredDomain) ||
+    !sameText(observation.phone_raw, normalized.phoneRaw) ||
+    !sameText(observation.phone_normalized, normalized.phoneNormalized) ||
+    !sameText(observation.address_raw, normalized.addressRaw) ||
+    !sameText(observation.address_normalized, normalized.addressNormalized) ||
+    !sameText(observation.category_raw, normalized.category) ||
+    !sameText(observation.company_name_raw, normalized.companyNameRaw) ||
+    !sameText(observation.company_name_normalized, normalized.companyNameNormalized) ||
+    !sameText(observation.place_id_raw, normalized.placeIdRaw) ||
+    !sameText(observation.place_id_normalized, normalized.placeIdNormalized) ||
+    Boolean(observation.place_id_reliable) !== Boolean(normalized.placeIdReliable) ||
+    !sameJson(observation.raw_details, normalized.rawDetails || {});
+}
+
+function provenanceGapSql(coverageExpr) {
+  return `EXISTS (
+    SELECT 1
+    FROM (
+      WITH RECURSIVE chain AS (
+        SELECT business_id, status, merged_into, source_execution_ids, source_plan_ids,
+               source_coverage_ids, search_keywords, 0 AS depth
+        FROM ${SCHEMA}.businesses
+        WHERE business_id = so.business_id
+        UNION ALL
+        SELECT b.business_id, b.status, b.merged_into, b.source_execution_ids, b.source_plan_ids,
+               b.source_coverage_ids, b.search_keywords, chain.depth + 1
+        FROM ${SCHEMA}.businesses b
+        JOIN chain ON b.business_id = chain.merged_into
+        WHERE chain.status = 'merged' AND chain.merged_into IS NOT NULL AND chain.depth < 32
+      )
+      SELECT * FROM chain
+      WHERE status <> 'merged' OR merged_into IS NULL
+      ORDER BY depth DESC
+      LIMIT 1
+    ) root
+    WHERE NOT (COALESCE(root.source_execution_ids, '[]'::jsonb) @> jsonb_build_array(b.execution_id::text))
+       OR (
+         COALESCE(e.plan_id, j.plan_id) IS NOT NULL
+         AND NOT (COALESCE(root.source_plan_ids, '[]'::jsonb) @> jsonb_build_array(COALESCE(e.plan_id, j.plan_id)::text))
+       )
+       OR (
+         ${coverageExpr} IS NOT NULL
+         AND NOT (COALESCE(root.source_coverage_ids, '[]'::jsonb) @> jsonb_build_array((${coverageExpr})::text))
+       )
+  )`;
+}
+
+// Exact Maps columns, not JavaScript-normalized text. A processed observation stores
+// this object from the same row, so eligibility becomes false until the source changes.
+const ELIGIBILITY_SNAPSHOT_SQL = `jsonb_build_object(
+  'website', b.website,
+  'phone_number', b.phone_number,
+  'address', b.address,
+  'business_category', b.business_category,
+  'raw_details', COALESCE(b.raw_details, '{}'::jsonb)
+)`;
+
+const OBSERVATION_REFRESH_SQL = `(
+  NOT (COALESCE(so.raw_payload, '{}'::jsonb) ? 'eligibilitySnapshot')
+  OR so.raw_payload->'eligibilitySnapshot' IS DISTINCT FROM ${ELIGIBILITY_SNAPSHOT_SQL}
+)`;
 
 function mergeBusinessRows(target, source, targetCluster, sourceCluster) {
   const members = [...targetCluster, ...sourceCluster];
@@ -560,16 +739,20 @@ class DeduplicationRepository {
     if (filters.planId) where.push(`COALESCE(e.plan_id::text, j.plan_id::text) = ${add(filters.planId)}::text`);
     if (filters.executionId) where.push(`b.execution_id = ${add(filters.executionId)}::uuid`);
     const checkpoint = job.checkpoint || {};
-    if (checkpoint.createdAt && checkpoint.businessId) {
-      where.push(`(b.created_at, b.business_id) > (${add(checkpoint.createdAt)}::timestamptz, ${add(checkpoint.businessId)}::uuid)`);
-    }
-    // Incremental jobs are idempotent: previously observed source rows remain
-    // eligible so verified coverage/plan provenance can be attached to their
-    // existing deduplicated business without creating duplicate observations.
-    const limit = add(job.batch_size);
+    const incremental = job.mode === 'incremental';
     const coverageExpr = filters.coverageId
       ? `${add(filters.coverageId)}::uuid`
       : 'cs.coverage_id';
+    // A created_at cursor is only a backfill resume point. Incremental eligibility
+    // is missing, stale source fields, or provenance not yet on the active root.
+    // A checkpoint cannot hide a website filled after the first import.
+    if (!incremental && checkpoint.createdAt && checkpoint.businessId) {
+      where.push(`(b.created_at, b.business_id) > (${add(checkpoint.createdAt)}::timestamptz, ${add(checkpoint.businessId)}::uuid)`);
+    }
+    if (incremental) {
+      where.push(`(so.observation_id IS NULL OR ${OBSERVATION_REFRESH_SQL} OR ${provenanceGapSql(coverageExpr)})`);
+    }
+    const limit = add(job.batch_size);
     const sql = `
       SELECT b.business_id, b.execution_id, b.search_job_id, b.listing_id, b.place_id,
              b.company_name, b.google_maps_url, b.website, b.phone_number, b.address,
@@ -592,6 +775,8 @@ class DeduplicationRepository {
         WHERE cp.value = COALESCE(e.plan_id, j.plan_id)::text
         ORDER BY s.created_at DESC LIMIT 1
       ) cs ON TRUE
+      LEFT JOIN ${SCHEMA}.source_observations so
+        ON so.source_system = 'm04' AND so.source_business_id = b.business_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY b.created_at, b.business_id
       LIMIT ${limit}`;
@@ -697,8 +882,9 @@ class DeduplicationRepository {
     }
   }
 
-  async upsertWebsite(client, businessId, normalized, sourceRow, observationId) {
+  async upsertWebsite(client, businessId, normalized, sourceRow, observationId, options = {}) {
     if (!normalized.websiteUrlNormalized) return { websiteId: null, linkCreated: false };
+    const countDelta = Number.isInteger(options.countDelta) ? options.countDelta : 1;
     const observedAt = observationTime(normalized, sourceRow);
     const website = await client.query(
       `INSERT INTO ${SCHEMA}.websites
@@ -708,13 +894,13 @@ class DeduplicationRepository {
        ON CONFLICT (normalized_url) DO UPDATE SET
          last_observed_at = GREATEST(${SCHEMA}.websites.last_observed_at, EXCLUDED.last_observed_at),
          first_observed_at = LEAST(${SCHEMA}.websites.first_observed_at, EXCLUDED.first_observed_at),
-         observation_count = ${SCHEMA}.websites.observation_count + 1,
-         updated_at = NOW()
+         observation_count = ${SCHEMA}.websites.observation_count + $10,
+         updated_at = CASE WHEN $10 > 0 THEN NOW() ELSE ${SCHEMA}.websites.updated_at END
        RETURNING website_id`,
       [
         randomUUID(), normalized.websiteUrlNormalized, normalized.websiteHost,
         normalized.websiteRegisteredDomain, normalized.websiteScheme, normalized.websitePath,
-        normalized.websiteQuery, normalized.websiteIsSocial, observedAt
+        normalized.websiteQuery, normalized.websiteIsSocial, observedAt, countDelta
       ]
     );
     const websiteId = website.rows[0].website_id;
@@ -918,6 +1104,231 @@ class DeduplicationRepository {
     return { merged: true, decisionId, targetBusinessId: targetRootId, mergedBusinessId: sourceRootId, mergedRow: merged };
   }
 
+  async lockActiveRoot(client, businessId) {
+    let current = businessId;
+    const seen = new Set();
+    for (let depth = 0; depth < 32 && current && !seen.has(current); depth += 1) {
+      seen.add(current);
+      const row = (await client.query(
+        `SELECT * FROM ${SCHEMA}.businesses WHERE business_id = $1 FOR UPDATE`,
+        [current]
+      )).rows[0];
+      if (!row) return null;
+      if (row.status !== 'merged' || !row.merged_into) return row;
+      current = row.merged_into;
+    }
+    return null;
+  }
+
+  async linkExistingWebsite(client, businessId, normalized, observationId) {
+    if (!normalized.websiteUrlNormalized) return { websiteId: null, linkCreated: false };
+    const existing = await client.query(
+      `SELECT website_id FROM ${SCHEMA}.websites WHERE normalized_url = $1`,
+      [normalized.websiteUrlNormalized]
+    );
+    const websiteId = existing.rows[0]?.website_id || null;
+    if (!websiteId) return { websiteId: null, linkCreated: false };
+    const link = await client.query(
+      `INSERT INTO ${SCHEMA}.business_websites
+        (business_id, website_id, raw_url, normalized_url, is_primary, first_source_observation_id)
+       VALUES ($1, $2, $3, $4,
+         NOT EXISTS (SELECT 1 FROM ${SCHEMA}.business_websites WHERE business_id = $1 AND is_primary = TRUE),
+         $5)
+       ON CONFLICT (business_id, website_id) DO NOTHING`,
+      [businessId, websiteId, normalized.websiteRaw, normalized.websiteUrlNormalized, observationId]
+    );
+    return { websiteId, linkCreated: link.rowCount === 1 };
+  }
+
+  async syncEligibilitySnapshot(client, observationId) {
+    await client.query(
+      `UPDATE ${SCHEMA}.source_observations so
+       SET raw_payload = jsonb_set(
+         COALESCE(so.raw_payload, '{}'::jsonb),
+         '{eligibilitySnapshot}',
+         ${ELIGIBILITY_SNAPSHOT_SQL},
+         true
+       )
+       FROM maps_worker.businesses b
+       WHERE so.observation_id = $1
+         AND b.business_id = so.source_business_id
+         AND (
+           NOT (COALESCE(so.raw_payload, '{}'::jsonb) ? 'eligibilitySnapshot')
+           OR so.raw_payload->'eligibilitySnapshot' IS DISTINCT FROM ${ELIGIBILITY_SNAPSHOT_SQL}
+         )`,
+      [observationId]
+    );
+  }
+
+  async persistSourceSnapshot(client, observation, normalized) {
+    if (observation && observationSnapshotChanged(observation, normalized)) {
+      await this.refreshSourceObservation(client, observation.observation_id, normalized);
+    }
+    if (observation?.observation_id) await this.syncEligibilitySnapshot(client, observation.observation_id);
+  }
+
+  async refreshSourceObservation(client, observationId, normalized) {
+    await client.query(
+      `UPDATE ${SCHEMA}.source_observations
+       SET place_id_raw = $2,
+           place_id_normalized = $3,
+           place_id_reliable = $4,
+           company_name_raw = $5,
+           company_name_normalized = $6,
+           phone_raw = $7,
+           phone_normalized = $8,
+           website_raw = $9,
+           website_url_normalized = $10,
+           website_host = $11,
+           website_registered_domain = $12,
+           address_raw = $13,
+           address_normalized = $14,
+           latitude_raw = $15,
+           longitude_raw = $16,
+           latitude_normalized = $17,
+           longitude_normalized = $18,
+           coordinate_reliability = $19,
+           country_code = $20,
+           city = $21,
+           city_normalized = $22,
+           category_raw = $23,
+           raw_details = $24::jsonb,
+           extracted_at = COALESCE($25::timestamptz, extracted_at)
+       WHERE observation_id = $1`,
+      [
+        observationId,
+        normalized.placeIdRaw, normalized.placeIdNormalized, Boolean(normalized.placeIdReliable),
+        normalized.companyNameRaw, normalized.companyNameNormalized,
+        normalized.phoneRaw, normalized.phoneNormalized,
+        normalized.websiteRaw, normalized.websiteUrlNormalized, normalized.websiteHost,
+        normalized.websiteRegisteredDomain, normalized.addressRaw, normalized.addressNormalized,
+        normalized.latitudeRaw ?? null, normalized.longitudeRaw ?? null,
+        normalized.latitudeNormalized, normalized.longitudeNormalized, normalized.coordinateReliability,
+        normalized.countryCode, normalized.city, normalized.cityNormalized, normalized.category,
+        JSON.stringify(normalized.rawDetails || {}), normalized.extractedAt || null
+      ]
+    );
+  }
+
+  async enrichExistingObservation(client, sourceRow, normalized) {
+    const locked = await client.query(
+      `SELECT * FROM ${SCHEMA}.source_observations
+       WHERE source_system = 'm04' AND source_business_id = $1
+       FOR UPDATE`,
+      [sourceRow.business_id]
+    );
+    const observation = locked.rows[0];
+    if (!observation) return { skipped: true, businessId: null, provenanceUpdated: false, enriched: false };
+    const observationId = observation.observation_id;
+    const previousUrl = observation.website_url_normalized || null;
+    const nextUrl = normalized.websiteUrlNormalized || null;
+    const countDelta = nextUrl && nextUrl !== previousUrl ? 1 : 0;
+
+    let rootId = observation.business_id ? await this.resolveRoot(client, observation.business_id) : null;
+    if (!rootId && observation.business_id) {
+      await this.persistSourceSnapshot(client, observation, normalized);
+      return {
+        skipped: true, businessId: null, observationId, provenanceUpdated: false,
+        enriched: false, websiteLinkCreated: false, rootStatus: 'missing'
+      };
+    }
+    if (!rootId && normalized.placeIdReliable && normalized.placeIdNormalized) {
+      const owner = await client.query(
+        `SELECT business_id FROM ${SCHEMA}.business_identifiers
+         WHERE identifier_type = 'place_id' AND normalized_value = $1 AND reliability = 'verified'
+         LIMIT 1`,
+        [normalized.placeIdNormalized]
+      );
+      const ownerId = owner.rows[0]?.business_id || null;
+      rootId = ownerId ? ((await this.resolveRoot(client, ownerId)) || ownerId) : null;
+    }
+    if (!rootId) {
+      rootId = await this.insertBusinessFromObservation(client, normalized, sourceRow, observationId);
+      await client.query(
+        `UPDATE ${SCHEMA}.source_observations SET business_id = $2 WHERE observation_id = $1`,
+        [observationId, rootId]
+      );
+      await this.insertIdentifiers(client, rootId, normalized, observationId);
+      const website = await this.upsertWebsite(client, rootId, normalized, sourceRow, observationId, { countDelta: nextUrl ? 1 : 0 });
+      await this.persistSourceSnapshot(client, observation, normalized);
+      return {
+        skipped: false,
+        outcome: 'observation_enriched',
+        businessId: rootId,
+        observationId,
+        websiteLinkCreated: website.linkCreated,
+        enriched: true,
+        provenanceUpdated: true,
+        anomalies: []
+      };
+    }
+
+    const owner = await this.lockActiveRoot(client, rootId);
+    if (!owner || owner.status !== 'active') {
+      if (owner) {
+        const provenance = enrichBusinessFromObservation(owner, normalized, sourceRow, observationId);
+        if (provenanceFieldsChanged(owner, provenance.row)) {
+          await this.updateBusinessRow(client, {
+            ...owner,
+            source_execution_ids: provenance.row.source_execution_ids,
+            source_plan_ids: provenance.row.source_plan_ids,
+            source_coverage_ids: provenance.row.source_coverage_ids,
+            search_keywords: provenance.row.search_keywords
+          });
+        }
+      }
+      await this.persistSourceSnapshot(client, observation, normalized);
+      return {
+        skipped: true, businessId: owner?.business_id || rootId, observationId, provenanceUpdated: false,
+        enriched: false, websiteLinkCreated: false, rootStatus: owner ? owner.status : 'missing'
+      };
+    }
+    if (owner.business_id !== observation.business_id && !observation.business_id) {
+      await client.query(
+        `UPDATE ${SCHEMA}.source_observations SET business_id = $2 WHERE observation_id = $1 AND business_id IS NULL`,
+        [observationId, owner.business_id]
+      );
+    }
+    const enriched = enrichBusinessFromObservation(owner, normalized, sourceRow, observationId);
+    const fieldsChanged = enrichmentFieldsChanged(owner, enriched.row);
+    const provenanceUpdated = provenanceFieldsChanged(owner, enriched.row);
+    if (fieldsChanged || provenanceUpdated) await this.updateBusinessRow(client, enriched.row);
+    if (fieldsChanged || provenanceUpdated || countDelta > 0) {
+      await this.insertIdentifiers(client, owner.business_id, normalized, observationId);
+    }
+    let website = { websiteId: null, linkCreated: false };
+    if (nextUrl && countDelta > 0) {
+      website = await this.upsertWebsite(client, owner.business_id, normalized, sourceRow, observationId, { countDelta });
+    } else if (nextUrl) {
+      website = await this.linkExistingWebsite(client, owner.business_id, normalized, observationId);
+    }
+    if (website.linkCreated && !fieldsChanged && !provenanceUpdated) {
+      await client.query(`UPDATE ${SCHEMA}.businesses SET updated_at = NOW() WHERE business_id = $1`, [owner.business_id]);
+    }
+    await this.persistSourceSnapshot(client, observation, normalized);
+    if (!fieldsChanged && !website.linkCreated) {
+      return {
+        skipped: true,
+        businessId: owner.business_id,
+        observationId,
+        provenanceUpdated,
+        enriched: false,
+        websiteLinkCreated: false,
+        snapshotOnly: !provenanceUpdated
+      };
+    }
+    return {
+      skipped: false,
+      outcome: 'observation_enriched',
+      businessId: owner.business_id,
+      observationId,
+      websiteLinkCreated: website.linkCreated,
+      enriched: true,
+      provenanceUpdated,
+      anomalies: []
+    };
+  }
+
   async ingestSourceRow(sourceRow, normalized, jobId, thresholds = DEFAULT_THRESHOLDS) {
     const client = await this.pool.connect();
     try {
@@ -925,43 +1336,9 @@ class DeduplicationRepository {
       await this.acquireLocks(client, normalized);
       const observationId = await this.insertSourceObservation(client, sourceRow, normalized, jobId);
       if (!observationId) {
-        // The source observation was already ingested by an earlier job. Still
-        // attach the newly verified execution/plan/coverage provenance to the
-        // existing deduplicated business so historical membership resolves
-        // without duplicating observations or businesses.
-        const existing = await client.query(
-          `SELECT business_id FROM ${SCHEMA}.source_observations
-           WHERE source_system = 'm04' AND source_business_id = $1`,
-          [sourceRow.business_id]
-        );
-        const observedBusinessId = existing.rows[0]?.business_id || null;
-        const existingBusinessId = observedBusinessId
-          ? ((await this.resolveRoot(client, observedBusinessId)) || observedBusinessId)
-          : null;
-        let provenanceUpdated = false;
-        if (existingBusinessId) {
-          const existingRow = await this.getBusinessRow(client, existingBusinessId);
-          if (existingRow) {
-            const executionIds = uniqueAppend(existingRow.source_execution_ids, [sourceRow.execution_id]);
-            const planIds = uniqueAppend(existingRow.source_plan_ids, [sourceRow.plan_id]);
-            const coverageIds = uniqueAppend(existingRow.source_coverage_ids, [sourceRow.coverage_id]);
-            if (
-              executionIds.length !== (existingRow.source_execution_ids || []).length ||
-              planIds.length !== (existingRow.source_plan_ids || []).length ||
-              coverageIds.length !== (existingRow.source_coverage_ids || []).length
-            ) {
-              await this.updateBusinessRow(client, {
-                ...existingRow,
-                source_execution_ids: executionIds,
-                source_plan_ids: planIds,
-                source_coverage_ids: coverageIds
-              });
-              provenanceUpdated = true;
-            }
-          }
-        }
+        const enriched = await this.enrichExistingObservation(client, sourceRow, normalized);
         await client.query('COMMIT');
-        return { skipped: true, businessId: existingBusinessId, provenanceUpdated };
+        return enriched;
       }
       const anomalies = [];
       if (normalized.phoneRaw && normalized.phoneReason === 'invalid_phone') {
@@ -1005,6 +1382,7 @@ class DeduplicationRepository {
         for (const anomaly of anomalies) {
           await this.recordAnomaly(client, jobId, observationId, rootId, anomaly.code, anomaly.details);
         }
+        await this.syncEligibilitySnapshot(client, observationId);
         await client.query('COMMIT');
         return {
           skipped: false,
@@ -1063,6 +1441,7 @@ class DeduplicationRepository {
       }
 
       if (mergedResult) {
+        await this.syncEligibilitySnapshot(client, observationId);
         await client.query('COMMIT');
         return {
           skipped: false,
@@ -1097,6 +1476,7 @@ class DeduplicationRepository {
           }
         }
       }
+      await this.syncEligibilitySnapshot(client, observationId);
       await client.query('COMMIT');
       return {
         skipped: false,
@@ -1561,5 +1941,7 @@ module.exports = {
   websiteToJson,
   observationToJson,
   candidateToJson,
-  decisionToJson
+  decisionToJson,
+  enrichBusinessFromObservation,
+  businessFieldsChanged
 };

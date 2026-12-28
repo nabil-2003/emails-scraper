@@ -54,6 +54,7 @@ function createService({
   const ownerId = config.ownerId;
   const resolvedClients = clients || createClients({ config, logger });
   const resourceManager = createResourceManager({ config, resourceProvider });
+  const pipelineBusy = new Set();
   const checkpoints = createCheckpointManager({ repository });
   const pipeline = createPipeline({
     repository,
@@ -69,7 +70,14 @@ function createService({
     config,
     clock,
     ownerId,
-    logger
+    logger,
+    isCopilotBusy: copilotId => pipelineBusy.has(copilotId),
+    reserveCopilot: copilotId => {
+      if (pipelineBusy.has(copilotId)) return false;
+      pipelineBusy.add(copilotId);
+      return true;
+    },
+    releaseCopilot: copilotId => pipelineBusy.delete(copilotId)
   });
   const recovery = createRecovery({ repository, config, clock, pipeline, logger });
 
@@ -88,8 +96,13 @@ function createService({
   };
 
   let timer = null;
+  let heartbeatTimer = null;
+  let enrichmentTimer = null;
+  let heartbeatInFlight = null;
+  let enrichmentInFlight = null;
   let tickInFlight = null;
   let stopped = true;
+  let enrichmentStopping = false;
 
   const messagingClient = messaging || createMessaging({
     config,
@@ -157,6 +170,16 @@ function createService({
   }
 
   async function processLease(lease, now, summary) {
+    if (pipelineBusy.has(lease.copilotId)) return;
+    pipelineBusy.add(lease.copilotId);
+    try {
+      await processLeaseUnlocked(lease, now, summary);
+    } finally {
+      pipelineBusy.delete(lease.copilotId);
+    }
+  }
+
+  async function processLeaseUnlocked(lease, now, summary) {
     const copilot = await repository.getCopilot(lease.copilotId);
     if (!copilot) return;
 
@@ -168,8 +191,12 @@ function createService({
           copilotId: lease.copilotId,
           state: 'releasing',
           result: result?.status || 'pending',
+          reason: result?.reason || null,
           target: result?.target || null
         });
+        logger?.info?.({ leaseId: lease.leaseId, copilotId: lease.copilotId,
+          result: result?.status || 'pending', reason: result?.reason || null },
+        'Cooperative release reconciliation completed');
         if (result?.status === 'finalized' && !result.alreadyFinalized) {
           await repository.incrementCounter('leases_released', 1, { now });
         }
@@ -204,10 +231,42 @@ function createService({
       });
     } catch (error) {
       stats.lastError = error?.message || String(error);
+      const dependencyCode = error?.dependsOnCode || error?.code || null;
+      if (dependencyCode === 'WORKER_BUSY' || dependencyCode === 'WORKER_ALREADY_ACTIVE') {
+        logger?.warn?.({ err: error, leaseId: lease.leaseId, copilotId: lease.copilotId },
+          'Maps Worker ownership conflict during resume; quarantining lease for reconciliation');
+        const marked = await repository.markLeaseReleasing({
+          leaseId: lease.leaseId,
+          ownerId,
+          reason: 'worker_ownership_reconciliation',
+          details: { dependencyCode, workerConflict: true },
+          now
+        }).catch(() => null);
+        await repository.addAnomaly(lease.copilotId, {
+          code: 'WORKER_OWNERSHIP_CONFLICT',
+          message: error?.message || String(error),
+          details: {
+            leaseId: lease.leaseId,
+            dependencyCode,
+            service: error?.service || null,
+            statusCode: error?.httpStatusCode || error?.statusCode || null
+          },
+          now
+        }).catch(() => {});
+        await repository.incrementCounter('worker_ownership_conflicts', 1, { now }).catch(() => {});
+        summary.leases.push({
+          leaseId: lease.leaseId,
+          copilotId: lease.copilotId,
+          state: marked?.lease?.state || 'releasing',
+          result: 'ownership_reconciliation_required',
+          error: error?.message || String(error)
+        });
+        return;
+      }
       logger?.error?.({ err: error, leaseId: lease.leaseId, copilotId: lease.copilotId },
         'Pipeline advance failed outside stage isolation');
       await repository.addAnomaly(lease.copilotId, {
-        code: error?.dependsOnCode || error?.code || 'PIPELINE_ADVANCE_ERROR',
+        code: dependencyCode || 'PIPELINE_ADVANCE_ERROR',
         message: error?.message || String(error),
         details: {
           leaseId: lease.leaseId,
@@ -403,40 +462,20 @@ function createService({
       return summary;
     }
 
-    summary.recovered = await recovery.reconcile({ now });
+    summary.recovered = await recovery.reconcile({ now, skipCopilots: pipelineBusy });
 
     const leases = await repository.listActiveLeases();
-    const owned = leases.filter((lease) => lease.ownerId === ownerId);
     // Confirm cooperative releases first so a paused/releasing lease can
     // release its slot before any new work is scheduled on the next tick.
-    for (const lease of owned.filter((item) => item.state === 'releasing')) {
+    // The authorized leader must reconcile quarantined releases even when
+    // they were created by a previous scheduler instance.
+    for (const lease of leases.filter((item) => item.state === 'releasing')) {
       await processLease(lease, now, summary);
     }
     const activeAfterRelease = await repository.listActiveLeases();
     for (const lease of activeAfterRelease) {
       if (lease.ownerId !== ownerId || lease.state !== 'active') continue;
       await processLease(lease, now, summary);
-    }
-
-    // Enrichment follows persisted membership, independently of Maps slot ownership.
-    const mapsOwners = new Set([...activeAfterRelease.map(l => l.copilotId),
-      ...(await repository.listActiveLeases()).map(l => l.copilotId)]);
-    let enrichmentOffset = 0;
-    for (;;) {
-      const page = await repository.listCopilots({ limit: 100, offset: enrichmentOffset });
-      for (const copilot of page.items) {
-        if (mapsOwners.has(copilot.copilotId) || copilot.userPaused || copilot.cancelRequested) continue;
-        if (!['queued', 'running', 'pausing', 'paused', 'draining', 'retrying', 'waiting_for_resources', 'waiting_for_dependencies'].includes(copilot.status)) continue;
-        if (copilot.status === 'paused' && copilot.blockingReason) continue;
-        if (copilot.retryAfter && new Date(copilot.retryAfter).getTime() > now.getTime()) continue;
-        const result = await pipeline.advance({ copilotId: copilot.copilotId, enrichmentOnly: true, now });
-        await applyEnrichmentResult(copilot, result, now);
-        summary.enrichment ||= [];
-        summary.enrichment.push({ copilotId: copilot.copilotId, status: result.status,
-          stage: result.stage || null, code: result.code || null });
-      }
-      enrichmentOffset += page.items.length;
-      if (!page.items.length || enrichmentOffset >= page.total) break;
     }
 
     if (messagingClient.isEnabled() && messagingClient.status().connected) {
@@ -470,6 +509,48 @@ function createService({
     return summary;
   }
 
+  async function doEnrichment(now) {
+    // Enrichment follows persisted membership, independently of Maps slot ownership.
+    if (!stopped && !await scheduler.isLeader(now)) return;
+    let enrichmentOffset = 0;
+    for (;;) {
+      if (enrichmentStopping) break;
+      if (!stopped && !await scheduler.isLeader(clock.now())) break;
+      const page = await repository.listCopilots({ limit: 100, offset: enrichmentOffset });
+      for (const copilot of page.items) {
+        if (enrichmentStopping) break;
+        if (copilot.userPaused || copilot.cancelRequested || pipelineBusy.has(copilot.copilotId)) continue;
+        if (!['queued', 'running', 'pausing', 'paused', 'draining', 'retrying', 'waiting_for_resources', 'waiting_for_dependencies'].includes(copilot.status)) continue;
+        if (copilot.status === 'paused' && copilot.blockingReason) continue;
+        if (copilot.retryAfter && new Date(copilot.retryAfter).getTime() > now.getTime()) continue;
+        pipelineBusy.add(copilot.copilotId);
+        try {
+          if ((await repository.listActiveLeases()).some(l => l.copilotId === copilot.copilotId)) continue;
+          const result = await pipeline.advance({ copilotId: copilot.copilotId, enrichmentOnly: true, now });
+          if (!stopped && !await scheduler.isLeader(clock.now())) break;
+          await applyEnrichmentResult(copilot, result, now);
+        } finally {
+          pipelineBusy.delete(copilot.copilotId);
+        }
+      }
+      enrichmentOffset += page.items.length;
+      if (!page.items.length || enrichmentOffset >= page.total) break;
+    }
+  }
+
+  function enrich({ now = clock.now() } = {}) {
+    if (enrichmentInFlight) return enrichmentInFlight;
+    enrichmentInFlight = (async () => {
+      try { await doEnrichment(nowDate(now)); }
+      catch (error) {
+        stats.lastError = error?.message || String(error);
+        logger?.error?.({ err: error }, 'Enrichment cycle failed');
+        throw error;
+      } finally { enrichmentInFlight = null; }
+    })();
+    return enrichmentInFlight;
+  }
+
   async function tick({ now = clock.now(), reason = 'poll' } = {}) {
     if (tickInFlight) return tickInFlight;
     tickInFlight = (async () => {
@@ -486,9 +567,26 @@ function createService({
     return tickInFlight;
   }
 
+  function heartbeat() {
+    if (heartbeatInFlight) return heartbeatInFlight;
+    heartbeatInFlight = (async () => {
+      try {
+        const now = clock.now();
+        return { at: now, ...(await scheduler.heartbeat(now)) };
+      } catch (error) {
+        logger?.warn?.({ err: error }, 'Scheduler heartbeat failed');
+        throw error;
+      } finally {
+        heartbeatInFlight = null;
+      }
+    })();
+    return heartbeatInFlight;
+  }
+
   async function start() {
     if (!stopped) return { started: false };
     stopped = false;
+    enrichmentStopping = false;
     stats.running = true;
     stats.startedAt = clock.now();
     const now = nowDate(clock.now());
@@ -497,19 +595,40 @@ function createService({
       tick({ reason: 'poll' }).catch(() => {});
     }, config.pollIntervalMs);
     timer.unref?.();
+    heartbeatTimer = setInterval(() => {
+      if (stopped) return;
+      heartbeat().catch(() => {});
+    }, config.leaseRenewIntervalMs);
+    heartbeatTimer.unref?.();
+    enrichmentTimer = setInterval(() => {
+      if (!stopped) enrich().catch(() => {});
+    }, config.pollIntervalMs);
+    enrichmentTimer.unref?.();
     tick({ now: clock.now(), reason: 'startup' }).catch(() => {});
+    enrich().catch(() => {});
     return { started: true };
   }
 
   async function stop() {
     if (stopped) return;
     stopped = true;
+    enrichmentStopping = true;
     stats.running = false;
     stats.stoppedAt = clock.now();
     if (timer) clearInterval(timer);
     timer = null;
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+    if (enrichmentTimer) clearInterval(enrichmentTimer);
+    enrichmentTimer = null;
+    try {
+      if (heartbeatInFlight) await heartbeatInFlight.catch(() => {});
+    } catch { /* ignore */ }
     try {
       if (tickInFlight) await tickInFlight.catch(() => {});
+    } catch { /* ignore */ }
+    try {
+      if (enrichmentInFlight) await enrichmentInFlight.catch(() => {});
     } catch { /* ignore */ }
     try { await requireMessaging().close?.(); } catch { /* ignore */ }
     try { await repository.releaseLeadership(LEADER_NAME, ownerId); } catch { /* ignore */ }
@@ -1239,7 +1358,7 @@ function createService({
   }
 
   async function reconcile({ now = clock.now() } = {}) {
-    return recovery.reconcile({ now });
+    return recovery.reconcile({ now, skipCopilots: pipelineBusy });
   }
 
   return {
@@ -1255,6 +1374,8 @@ function createService({
     messaging: messagingClient,
     stats,
     tick,
+    enrich,
+    heartbeat,
     start,
     stop,
     kick,

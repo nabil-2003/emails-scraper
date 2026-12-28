@@ -42,7 +42,17 @@ function loadConfig(env = process.env) {
     dohEnabled: booleanEnv(env, 'MAPS_DOH_ENABLED', true),
     dohUrl: readDohUrl(env, 'MAPS_DOH_URL', 'https://cloudflare-dns.com/dns-query'),
     dohSecondaryUrl: readDohUrl(env, 'MAPS_DOH_SECONDARY_URL', 'https://dns.google/dns-query'),
-    conventionalDnsFallback: booleanEnv(env, 'MAPS_CONVENTIONAL_DNS_FALLBACK', false)
+    conventionalDnsFallback: booleanEnv(env, 'MAPS_CONVENTIONAL_DNS_FALLBACK', false),
+    detailEnabled: booleanEnv(env, 'MAPS_DETAIL_ENABLED', true),
+    detailConcurrency: integerEnv(env, 'MAPS_DETAIL_CONCURRENCY', 2, 1, 20),
+    detailLeaseSeconds: integerEnv(env, 'MAPS_DETAIL_LEASE_SECONDS', 120, 15, 3600),
+    detailPollMs: integerEnv(env, 'MAPS_DETAIL_POLL_MS', 500, 50, 60000),
+    detailNavigationTimeoutMs: integerEnv(env, 'MAPS_DETAIL_NAVIGATION_TIMEOUT_MS', 15000, 1000, 120000),
+    detailLoadingTimeoutMs: integerEnv(env, 'MAPS_DETAIL_LOADING_TIMEOUT_MS', 10000, 500, 120000),
+    detailMaxAttempts: integerEnv(env, 'MAPS_DETAIL_MAX_ATTEMPTS', 3, 1, 20),
+    detailRetryBaseMs: integerEnv(env, 'MAPS_DETAIL_RETRY_BASE_MS', integerEnv(env, 'MAPS_RETRY_BASE_MS', 1500, 100, 60000), 0, 600000),
+    detailMaxRetryDelayMs: integerEnv(env, 'MAPS_DETAIL_MAX_RETRY_DELAY_MS', 30000, 0, 600000),
+    detailMaxHtmlBytes: integerEnv(env, 'MAPS_DETAIL_MAX_HTML_BYTES', 2 * 1024 * 1024, 64 * 1024, 20 * 1024 * 1024)
   };
 }
 

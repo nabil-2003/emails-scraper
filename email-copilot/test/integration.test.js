@@ -98,7 +98,7 @@ function createHarness({ copilots, apiKey = 'super-secret-key', extractor = null
   const service = createService({
     repository, remote, scheduler, extractor, config, clock: time.now
   });
-  return { service, repository, scheduler, mock, time, config };
+  return { service, repository, scheduler, remote, mock, time, config };
 }
 
 test('active and running copilots map to deterministic M08 children with one scheduling group', async () => {
@@ -162,6 +162,9 @@ test('more than 100 leads are delivered in batches and duplicate scopes are not 
   harness.scheduler.start(rotterdam);
   await harness.service.tick();
   await harness.service.tick();
+  assert.equal((await harness.repository.listBatches('42')).length, 1);
+  harness.time.advance(60000);
+  await harness.service.tick();
   const candidates = await harness.repository.listCandidates('42');
   assert.equal(candidates.length, 101);
   const batches = await harness.repository.listBatches('42');
@@ -172,6 +175,63 @@ test('more than 100 leads are delivered in batches and duplicate scopes are not 
   const parent = await harness.repository.getExternalCopilot('42');
   assert.ok(parent.runningAnnouncedAt);
   assert.equal(parent.completedAnnouncedAt || null, null);
+});
+
+test('partial batch waits 60 seconds from the persisted oldest candidate across restart', async () => {
+  const h = createHarness({ copilots: [{ id: 42, status: 'running',
+    targetAudience: { searchQuery: 'Gardening', country: 'NL', locations: [] } }] });
+  await h.service.tick();
+  const child = (await h.repository.listChildren('42'))[0];
+  h.scheduler.leads.set(child.m08CopilotId, [lead(1)]);
+  h.scheduler.start(child.m08CopilotId);
+  await h.service.tick();
+  assert.equal((await h.repository.listBatches('42')).length, 0);
+  h.time.advance(59999);
+  await h.service.tick();
+  assert.equal((await h.repository.listBatches('42')).length, 0);
+  const restarted = createService({ repository: h.repository, remote: h.remote,
+    scheduler: h.scheduler, config: h.config, clock: h.time.now });
+  h.time.advance(1);
+  await restarted.tick();
+  assert.equal((await h.repository.listBatches('42')).length, 1);
+});
+
+test('finished children flush a partial batch immediately', async () => {
+  const h = createHarness({ copilots: [{ id: 42, status: 'running',
+    targetAudience: { searchQuery: 'Gardening', country: 'NL', locations: [] } }] });
+  await h.service.tick();
+  const child = (await h.repository.listChildren('42'))[0];
+  h.scheduler.leads.set(child.m08CopilotId, [lead(1)]);
+  h.scheduler.start(child.m08CopilotId);
+  await h.service.tick();
+  h.scheduler.finish(child.m08CopilotId);
+  await h.service.tick();
+  assert.equal((await h.repository.listBatches('42')).length, 1);
+});
+
+test('stopped parents do not flush and each active parent has its own timer', async () => {
+  const h = createHarness({ copilots: [
+    { id: 42, status: 'running', targetAudience: { searchQuery: 'Gardening', country: 'NL', locations: [] } },
+    { id: 43, status: 'running', targetAudience: { searchQuery: 'Gardening', country: 'FR', locations: [] } }
+  ] });
+  await h.service.tick();
+  const a = (await h.repository.listChildren('42'))[0];
+  const b = (await h.repository.listChildren('43'))[0];
+  h.scheduler.leads.set(a.m08CopilotId, [lead(1)]);
+  h.scheduler.start(a.m08CopilotId);
+  await h.service.tick();
+  h.time.advance(30000);
+  h.scheduler.leads.set(b.m08CopilotId, [lead(2)]);
+  h.scheduler.start(b.m08CopilotId);
+  await h.service.tick();
+  h.mock.setStatus('42', 'stopped');
+  h.time.advance(30000);
+  await h.service.tick();
+  assert.equal((await h.repository.listBatches('42')).length, 0);
+  assert.equal((await h.repository.listBatches('43')).length, 0);
+  h.time.advance(30000);
+  await h.service.tick();
+  assert.equal((await h.repository.listBatches('43')).length, 1);
 });
 
 test('partial responses and network failures do not lose leads or complete the parent', async () => {
@@ -188,6 +248,8 @@ test('partial responses and network failures do not lose leads or complete the p
   harness.scheduler.leads.set(child.m08CopilotId, [lead(1), lead(2)]);
   harness.scheduler.start(child.m08CopilotId);
   harness.mock.setFailure('network');
+  await harness.service.tick();
+  harness.time.advance(60000);
   await harness.service.tick();
   harness.mock.setFailure(null);
   let candidates = await harness.repository.listCandidates('42');

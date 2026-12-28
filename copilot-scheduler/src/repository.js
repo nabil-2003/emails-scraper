@@ -286,6 +286,21 @@ class CopilotSchedulerRepository {
     this.pool = pool;
   }
 
+  async orphanedScheduledPlan(planId) {
+    const result = await this.pool.query(
+      `SELECT s.copilot_id FROM ${SCHEMA}.copilot_pipeline_stages s
+       WHERE ((s.stage = 'search_plan' AND s.external_id = $1)
+         OR (s.stage = 'coverage' AND EXISTS (
+           SELECT 1 FROM coverage_engine.zones z
+           WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1)))
+         AND NOT EXISTS (
+           SELECT 1 FROM ${SCHEMA}.scheduling_leases l
+           WHERE l.copilot_id = s.copilot_id AND l.state = 'active' AND l.lease_expires_at > NOW())
+       LIMIT 1`, [planId]
+    );
+    return result.rows[0]?.copilot_id || null;
+  }
+
   async ping() {
     await this.pool.query('SELECT 1');
     return true;
@@ -830,6 +845,7 @@ class CopilotSchedulerRepository {
          renewed_at = $3,
          updated_at = $3
        WHERE lease_id = $1 AND owner_id = $2 AND state IN ('active', 'releasing')
+         AND lease_expires_at > $3
        RETURNING *`,
       [leaseId, ownerId, now, leaseMs]
     );
@@ -1024,6 +1040,42 @@ class CopilotSchedulerRepository {
     });
   }
 
+  async renewHeartbeat({
+    name = 'copilot-scheduler', ownerId, token, leaderLeaseMs, leaseMs, now
+  }) {
+    return this.withTransaction(async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('copilot_scheduler.leader'))`);
+      const leader = await client.query(
+        `UPDATE ${SCHEMA}.scheduler_leader SET
+           expires_at = $4::timestamptz + ($5 * INTERVAL '1 millisecond'),
+           updated_at = $4
+         WHERE name = $1 AND owner_id = $2 AND lease_token = $3
+           AND expires_at > $4
+         RETURNING *`,
+        [name, ownerId, token, now, leaderLeaseMs]
+      );
+      if (!leader.rowCount) {
+        return { leadershipRenewed: false, leader: null, renewedLeases: [] };
+      }
+      const leases = await client.query(
+        `UPDATE ${SCHEMA}.scheduling_leases SET
+           lease_expires_at = $2::timestamptz + ($3 * INTERVAL '1 millisecond'),
+           renewed_at = $2,
+           updated_at = $2
+         WHERE owner_id = $1
+           AND state IN ('active', 'releasing')
+           AND lease_expires_at > $2
+         RETURNING *`,
+        [ownerId, now, leaseMs]
+      );
+      return {
+        leadershipRenewed: true,
+        leader: mapLeader(leader.rows[0]),
+        renewedLeases: leases.rows.map(leaseToJson)
+      };
+    });
+  }
+
   async getLeadership(name = 'copilot-scheduler') {
     const result = await this.pool.query(
       `SELECT * FROM ${SCHEMA}.scheduler_leader WHERE name = $1`,
@@ -1083,55 +1135,62 @@ class CopilotSchedulerRepository {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('copilot_scheduler.leases'))`);
       const expired = await client.query(
         `SELECT * FROM ${SCHEMA}.scheduling_leases
-         WHERE state IN ('active', 'releasing') AND lease_expires_at <= $1
+         WHERE state = 'active' AND lease_expires_at <= $1
          ORDER BY lease_expires_at FOR UPDATE`,
         [now]
       );
       const recovered = [];
       for (const row of expired.rows) {
         const lease = leaseToJson(row);
-        await client.query(
+        const leaseResult = await client.query(
           `UPDATE ${SCHEMA}.scheduling_leases SET
-             state = 'expired', released_at = $2, release_reason = 'lease_expired', updated_at = $2
-           WHERE lease_id = $1`,
+             state = 'releasing',
+             pausing_started_at = COALESCE(pausing_started_at, $2),
+             release_reason = COALESCE(release_reason, 'lease_expired'),
+             updated_at = $2
+           WHERE lease_id = $1
+           RETURNING *`,
           [lease.leaseId, now]
         );
+        const quarantinedLease = leaseToJson(leaseResult.rows[0]);
         const copilot = await this._getCopilotForUpdate(client, lease.copilotId);
-        if (!copilot) continue;
-        const terminal = ['completed', 'failed', 'cancelled'].includes(copilot.status);
-        if (terminal) continue;
-        let target = 'paused';
-        let enqueue = true;
-        let reason = 'lease_expired';
-        if (copilot.cancel_requested) {
-          target = 'cancelled';
-          enqueue = false;
-          reason = 'cancel_requested_lease_expired';
-        } else if (copilot.user_paused) {
-          target = 'paused';
-          enqueue = false;
-          reason = 'user_paused_lease_expired';
+        if (!copilot) {
+          recovered.push({
+            lease: quarantinedLease, copilot: null, target: 'pausing', enqueue: false, quarantined: true
+          });
+          continue;
         }
+        const terminal = ['completed', 'failed', 'cancelled'].includes(copilot.status);
+        if (terminal) {
+          recovered.push({
+            lease: quarantinedLease,
+            copilot: copilotToJson(copilot),
+            target: copilot.status,
+            enqueue: false,
+            quarantined: true
+          });
+          continue;
+        }
+        let reason = 'lease_expired';
+        if (copilot.cancel_requested) reason = 'cancel_requested_lease_expired';
+        else if (copilot.user_paused) reason = 'user_paused_lease_expired';
         const updated = await this._updateCopilotRow(client, lease.copilotId, {
-          status: target,
+          status: 'pausing',
           pauseReason: reason,
-          finishedAt: ['completed', 'failed', 'cancelled'].includes(target) ? now : copilot.finished_at
+          finishedAt: copilot.finished_at
         }, now);
         await this._removeQueue(client, lease.copilotId);
-        if (enqueue && target === 'paused') {
-          await this._enqueue(client, lease.copilotId, now);
-        }
-        await this._transition(client, lease.copilotId, copilot.status, target, {
-          reason, details: { leaseId: lease.leaseId, recovered: true }, now
+        await this._transition(client, lease.copilotId, copilot.status, 'pausing', {
+          reason, details: { leaseId: lease.leaseId, recovered: true, quarantined: true }, now
         });
         await this._event(client, lease.copilotId, 'copilot.lease_expired_recovered', {
-          message: 'Expired scheduling lease recovered from persistent state',
-          details: { leaseId: lease.leaseId, target, enqueue }, now
+          message: 'Expired scheduling lease quarantined in releasing state pending Maps Worker reconciliation',
+          details: { leaseId: lease.leaseId, target: 'pausing', enqueue: false, quarantined: true }, now
         });
         await this._anomaly(client, lease.copilotId, {
           code: 'LEASE_EXPIRED',
-          message: 'Scheduling lease expired and was recovered',
-          details: { leaseId: lease.leaseId, target },
+          message: 'Scheduling lease expired and was quarantined pending worker ownership reconciliation',
+          details: { leaseId: lease.leaseId, target: 'pausing', quarantined: true },
           now
         });
         await this._outbox(client, {
@@ -1139,10 +1198,16 @@ class CopilotSchedulerRepository {
           routingKey: 'reconcile.run',
           aggregateId: lease.copilotId,
           copilotId: lease.copilotId,
-          payload: { copilotId: lease.copilotId, reason },
+          payload: { copilotId: lease.copilotId, reason, quarantined: true },
           now
         });
-        recovered.push({ lease, copilot: copilotToJson(updated), target, enqueue });
+        recovered.push({
+          lease: quarantinedLease,
+          copilot: copilotToJson(updated),
+          target: 'pausing',
+          enqueue: false,
+          quarantined: true
+        });
       }
       return recovered;
     });

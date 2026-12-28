@@ -283,14 +283,14 @@ class EmailCopilotRepository {
     const result = await this.pool.query(
       `INSERT INTO ${SCHEMA}.delivery_candidates
         (candidate_id, external_id, child_id, business_id, email_id, dedupe_key,
-         company_name, email, payload, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, 'pending')
+         company_name, email, payload, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, 'pending', $10, $10)
        ON CONFLICT (external_id, dedupe_key) DO NOTHING
        RETURNING *`,
       [
         candidateId, record.externalId, record.childId, record.businessId || null,
         record.emailId || null, record.dedupeKey, record.companyName, record.email,
-        JSON.stringify(record.payload)
+        JSON.stringify(record.payload), record.now || new Date()
       ]
     );
     return { inserted: Boolean(result.rows[0]), candidate: candidateToJson(result.rows[0]) };

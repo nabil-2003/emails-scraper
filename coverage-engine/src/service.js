@@ -106,7 +106,23 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
       if(execution&&['complete','partial','blocked','failed'].includes(execution.status)) break;
       const sessionNow=await get(session.coverage_id);
       if(sessionNow.status!=='running') return;
-      const workerState=await ensureZoneWorker({api,workerUrl:config.workerUrl,plannerUrl:config.plannerUrl,planId:zone.plan_id});
+      const workerState=await ensureZoneWorker({api,workerUrl:config.workerUrl,plannerUrl:config.plannerUrl,planId:zone.plan_id,
+        authorized: async()=>{
+          let result;
+          try {
+            result=await pool.query(`SELECT s.copilot_id FROM copilot_scheduler.copilot_pipeline_stages s
+              WHERE s.stage='coverage' AND (s.external_id=$1 OR s.checkpoint->>'coverageId'=$1)`,
+              [session.coverage_id]);
+          } catch(error) {
+            if(error.code==='42P01'||error.code==='3F000') return true;
+            throw error;
+          }
+          if(!result.rows.length) return true;
+          const owner=await pool.query(`SELECT 1 FROM copilot_scheduler.scheduling_leases
+            WHERE copilot_id=ANY($1::text[]) AND state='active' AND lease_expires_at>NOW() LIMIT 1`,
+            [result.rows.map(row=>row.copilot_id)]);
+          return owner.rowCount>0;
+        }});
       if(workerState.waiting) {
         await pool.query(`UPDATE ${S}.sessions SET error=$2,updated_at=now() WHERE coverage_id=$1`,
           [session.coverage_id,JSON.stringify({code:workerState.reason,zoneId:zone.zone_id,planId:zone.plan_id})]);

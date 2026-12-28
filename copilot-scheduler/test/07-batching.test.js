@@ -106,12 +106,12 @@ test('enrichment without a Maps lease observes retry backoff and resumes the sam
     if (submissions === 1) throw new Error('temporary dependency failure');
     return original(payload);
   };
-  await c.service.tick({ now: c.clock.now() });
+  await c.service.enrich({ now: c.clock.now() });
   assert.equal((await c.repository.getCopilot(c.copilot.copilotId)).status, 'retrying');
-  await c.service.tick({ now: c.clock.now() });
+  await c.service.enrich({ now: c.clock.now() });
   assert.equal(submissions, 1);
   c.clock.advance(1001);
-  await c.service.tick({ now: c.clock.now() });
+  await c.service.enrich({ now: c.clock.now() });
   assert.equal(submissions, 2);
   const ledger = await c.repository.listExternalJobs(c.copilot.copilotId, { stage: 'extraction' });
   assert.equal(ledger.total, 1);
@@ -126,7 +126,7 @@ test('system-paused enrichment with terminal discovery resumes without another M
   await c.repository.updateCopilot(c.copilot.copilotId, {
     status: 'paused', userPaused: false, pauseReason: 'lease_expired'
   }, { now: c.clock.now() });
-  await c.service.tick({ now: c.clock.now() });
+  await c.service.enrich({ now: c.clock.now() });
   assert.equal(c.clientState.extractionJobs.size, 1);
   assert.equal(c.calls.filter(call => call.name === 'mapsWorker.start').length, 0);
 });
@@ -137,11 +137,11 @@ test('exhausted enrichment retries without a Maps lease become terminal', async 
   let requests = 0;
   c.clients.extractor.createJob = async () => { requests++; throw new Error('unavailable'); };
   for (let attempt = 0; attempt < 3; attempt++) {
-    await c.service.tick({ now: c.clock.now() });
+    await c.service.enrich({ now: c.clock.now() });
     c.clock.advance(11000);
   }
   assert.equal((await c.repository.getCopilot(c.copilot.copilotId)).status, 'failed');
-  await c.service.tick({ now: c.clock.now() });
+  await c.service.enrich({ now: c.clock.now() });
   assert.equal(requests, 3);
   assert.equal((await c.repository.listExternalJobs(c.copilot.copilotId, { stage: 'extraction' })).total, 1);
 });

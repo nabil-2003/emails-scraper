@@ -56,6 +56,21 @@ function createApp({ repository, planner, service, logger = true }) {
     }
     return service.release(planId);
   });
+  app.get('/worker/detail/metrics', async (request) => service.getDetailMetrics({
+    planId: request.query.planId || null,
+    searchJobId: request.query.searchJobId || null,
+    executionId: request.query.executionId || null
+  }));
+
+  app.post('/worker/detail/enqueue', async (request) => {
+    const body = request.body || {};
+    return service.enqueueHistoricalDetails({
+      planId: body.planId || null,
+      executionId: body.executionId || null,
+      searchJobId: body.searchJobId || null
+    });
+  });
+
   app.get('/worker/status', async () => service.getStatus());
 
   app.get('/executions/:executionId', {

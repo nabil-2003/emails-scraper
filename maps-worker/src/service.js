@@ -24,7 +24,8 @@ function createWorkerService({
   browserManager,
   config,
   logger,
-  search = runGoogleMapsSearch
+  search = runGoogleMapsSearch,
+  detailWorker = null
 }) {
   let state = null;
   let loopPromise = null;
@@ -35,16 +36,34 @@ function createWorkerService({
   let leaseLost = null;
   let currentJob = null;
 
+  async function saveAuthorizedState(next) {
+    if (repository.saveAuthorizedWorkerState) {
+      const saved = await repository.saveAuthorizedWorkerState(next);
+      if (saved) return saved;
+    } else if (!repository.planHasSchedulerLease || await repository.planHasSchedulerLease(next.planId)) {
+      return repository.saveWorkerState(next);
+    }
+    throw new WorkerServiceError('An active scheduler lease is required for this plan.', 409, 'SCHEDULER_LEASE_REQUIRED');
+  }
+
   async function initialize() {
     state = await repository.getWorkerState(config.workerId || randomUUID());
+    config.workerId = state.workerId;
     pauseRequested = state.status === 'paused' || state.status === 'blocked';
+    if (detailWorker && !pauseRequested) await detailWorker.start();
     if (['running', 'interrupted'].includes(state.status) && state.planId) {
+      if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(state.planId)) {
+        pauseRequested = true;
+        return getStatus();
+      }
       retryFailedOnStart = false;
-      state = await repository.saveWorkerState({
-        ...state,
-        status: 'running',
-        lastError: null
-      });
+      try {
+        state = await saveAuthorizedState({ ...state, status: 'running', lastError: null });
+      } catch (error) {
+        if (error.code !== 'SCHEDULER_LEASE_REQUIRED') throw error;
+        pauseRequested = true;
+        return getStatus();
+      }
       startLoop(state.planId);
     }
     return getStatus();
@@ -56,6 +75,9 @@ function createWorkerService({
     }
     if (!planId) {
       throw new WorkerServiceError('planId is required to start the Maps Worker.', 400);
+    }
+    if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(planId)) {
+      throw new WorkerServiceError('An active scheduler lease is required for this plan.', 409, 'SCHEDULER_LEASE_REQUIRED');
     }
     const health = await planner.health();
     if (health.status !== 'ok') {
@@ -74,7 +96,7 @@ function createWorkerService({
     }
     pauseRequested = false;
     retryFailedOnStart = true;
-    state = await repository.saveWorkerState({
+    state = await saveAuthorizedState({
       status: 'running',
       planId,
       workerId: state?.workerId || config.workerId || randomUUID(),
@@ -83,6 +105,7 @@ function createWorkerService({
       lastError: null
     });
     startLoop(planId);
+    if (detailWorker) await detailWorker.resume();
     return getStatus();
   }
 
@@ -121,6 +144,7 @@ function createWorkerService({
       lastError: null
     });
     await browserManager.interruptActivePages();
+    await detailWorker?.pause();
     return getStatus();
   }
 
@@ -174,10 +198,13 @@ function createWorkerService({
     if (!state?.planId) {
       throw new WorkerServiceError('There is no plan to resume.', 409, 'WORKER_NOT_RESUMABLE');
     }
+    if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(state.planId)) {
+      throw new WorkerServiceError('An active scheduler lease is required for this plan.', 409, 'SCHEDULER_LEASE_REQUIRED');
+    }
     pauseRequested = false;
     retryFailedOnStart = true;
     if (loopPromise) {
-      state = await repository.saveWorkerState({
+      state = await saveAuthorizedState({
         ...state,
         status: 'running',
         currentExecutionId: activeExecutionId,
@@ -185,7 +212,7 @@ function createWorkerService({
         lastError: null
       });
     } else {
-      state = await repository.saveWorkerState({
+      state = await saveAuthorizedState({
         ...state,
         status: 'running',
         currentExecutionId: null,
@@ -194,12 +221,50 @@ function createWorkerService({
       });
       startLoop(state.planId);
     }
+    if (detailWorker) await detailWorker.resume();
     return getStatus();
+  }
+
+  async function enqueueHistoricalDetails({ planId = null, executionId = null, searchJobId = null } = {}) {
+    if (!planId && !executionId && !searchJobId) {
+      throw new WorkerServiceError(
+        'Historical detail enqueue requires planId, executionId, or searchJobId. A full backfill is not started automatically.',
+        400,
+        'DETAIL_SCOPE_REQUIRED'
+      );
+    }
+    const rows = await repository.listBusinessesMissingWebsite({ planId, executionId, searchJobId });
+    const summary = { examined: rows.length, enqueued: 0, cacheHits: 0, skipped: 0 };
+    for (const row of rows) {
+      const outcome = await repository.observeBusinessForDetail({
+        business: {
+          companyName: row.companyName,
+          googleMapsUrl: row.googleMapsUrl,
+          placeId: row.placeId,
+          website: row.website,
+          phoneNumber: row.phoneNumber,
+          address: row.address,
+          businessCategory: row.businessCategory,
+          maxAttempts: config.detailMaxAttempts
+        },
+        businessId: row.businessId,
+        executionId: row.executionId,
+        searchJobId: row.searchJobId,
+        planId: row.planId
+      });
+      if (outcome.cacheHit) summary.cacheHits += 1;
+      else if (outcome.enqueued) summary.enqueued += 1;
+      else summary.skipped += 1;
+    }
+    return summary;
   }
 
   async function workerLoop(planId) {
     let retryFailed = retryFailedOnStart;
     while (!stopping) {
+      if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(planId)) {
+        pauseRequested = true;
+      }
       if (pauseRequested) {
         await saveControlState('paused', planId, activeExecutionId);
         await delay(config.pollIntervalMs);
@@ -324,8 +389,13 @@ function createWorkerService({
             config,
             job,
             shouldPause: () => pauseRequested || stopping || Boolean(leaseLost),
-            onBusiness: async (business) =>
-              (await repository.storeBusiness(execution.executionId, business)).inserted,
+            onBusiness: async (business) => {
+              const stored = await repository.storeBusiness(execution.executionId, business);
+              queueDetailObservation({
+                repository, logger, config, job, executionId: execution.executionId, business, stored
+              });
+              return stored.inserted;
+            },
             onDuplicate: () => repository.recordDuplicate(execution.executionId),
             onScroll: () => repository.recordScroll(execution.executionId)
           });
@@ -401,6 +471,7 @@ function createWorkerService({
             activeExecutionId = null;
             currentJob = null;
             pauseRequested = true;
+            await detailWorker?.pause();
             await saveControlState('blocked', job.planId, null, errorDetails(error));
             return;
           }
@@ -499,6 +570,10 @@ function createWorkerService({
     let currentExecution = null;
     const currentId = activeExecutionId || state.currentExecutionId;
     if (currentId) currentExecution = await repository.getExecution(currentId);
+    const detail = detailWorker ? {
+      ...detailWorker.snapshot(),
+      ...(repository.getDetailMetrics ? await repository.getDetailMetrics({ planId: state.planId }) : {})
+    } : null;
     return {
       status: state.status,
       active: Boolean(loopPromise),
@@ -509,7 +584,8 @@ function createWorkerService({
       currentQuery: currentJob?.searchQuery || currentExecution?.searchQuery || null,
       lastError: state.lastError,
       updatedAt: state.updatedAt,
-      currentExecution
+      currentExecution,
+      detail
     };
   }
 
@@ -528,6 +604,7 @@ function createWorkerService({
         }
       });
     }
+    await detailWorker?.stop();
     await browserManager.close();
   }
 
@@ -542,8 +619,21 @@ function createWorkerService({
     getBusinesses: (executionId, limit, offset) =>
       repository.listBusinesses(executionId, limit, offset),
     shutdown,
+    enqueueHistoricalDetails,
+    getDetailMetrics: (filters) => repository.getDetailMetrics(filters),
     WorkerServiceError
   };
+}
+
+function queueDetailObservation({ repository, logger, config, job, executionId, business, stored }) {
+  if (!stored?.businessId || config.detailEnabled === false) return;
+  repository.observeBusinessForDetail({
+    business: { ...business, maxAttempts: config.detailMaxAttempts },
+    businessId: stored.businessId,
+    executionId,
+    searchJobId: job.jobId,
+    planId: job.planId
+  }).catch((error) => logger?.warn?.({ err: error }, 'Detail enqueue failed'));
 }
 
 function errorDetails(error) {
@@ -559,4 +649,4 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-module.exports = { createWorkerService, WorkerServiceError, errorDetails };
+module.exports = { createWorkerService, WorkerServiceError, errorDetails, queueDetailObservation };

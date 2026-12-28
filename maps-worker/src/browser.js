@@ -33,6 +33,8 @@ class BrowserManager {
     this.browser = null;
     this.launching = null;
     this.contexts = new Set();
+    this.detailContexts = new Set();
+    this.idleDetailPages = [];
   }
 
   async getBrowser() {
@@ -73,6 +75,41 @@ class BrowserManager {
     };
   }
 
+  async borrowDetailPage() {
+    const idle = this.idleDetailPages.pop();
+    if (idle) return idle;
+    const browser = await this.getBrowser();
+    const context = await browser.newContext({
+      locale: this.config.locale,
+      acceptDownloads: false,
+      serviceWorkers: 'block'
+    });
+    this.detailContexts.add(context);
+    const page = await context.newPage();
+    page.setDefaultNavigationTimeout(this.config.detailNavigationTimeoutMs || this.config.navigationTimeoutMs);
+    page.setDefaultTimeout(this.config.detailLoadingTimeoutMs || this.config.loadingTimeoutMs);
+    return {
+      page,
+      context,
+      close: async () => {
+        this.detailContexts.delete(context);
+        await context.close().catch(() => {});
+      }
+    };
+  }
+
+  releaseDetailPage(session) {
+    if (!session || !this.detailContexts.has(session.context)) return;
+    this.idleDetailPages.push(session);
+  }
+
+  async interruptDetailPages() {
+    const idle = this.idleDetailPages.splice(0);
+    await Promise.all(idle.map((session) => session.close().catch(() => {})));
+    await Promise.all([...this.detailContexts].map((context) => context.close().catch(() => {})));
+    this.detailContexts.clear();
+  }
+
   async interruptActivePages() {
     await Promise.all([...this.contexts].map((context) => context.close().catch(() => {})));
     this.contexts.clear();
@@ -80,6 +117,7 @@ class BrowserManager {
 
   async close() {
     await this.interruptActivePages();
+    await this.interruptDetailPages();
     if (this.browser?.isConnected()) await this.browser.close();
     this.browser = null;
   }
@@ -587,6 +625,8 @@ module.exports = {
   extractPlaceId,
   extractPlaceCoordinates,
   normalizeBusiness,
+  normalizeLabel,
+  normalizeText,
   normalizeBounds,
   boundsCenter,
   zoomForBounds,
