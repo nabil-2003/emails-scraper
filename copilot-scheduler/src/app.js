@@ -6,13 +6,16 @@ const { AppError, ValidationError } = require('./errors');
 
 const UUID_PATTERN = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$';
 
+const COUNTRY_SCHEMA = { type: 'string', minLength: 2, maxLength: 80 };
+
 const COMPLETION_CONDITIONS_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     includeSocial: { type: 'boolean' },
     allowCompletionWithAnomalies: { type: 'boolean' },
-    refresh: { type: 'boolean' }
+    refresh: { type: 'boolean' },
+    schedulingGroup: { type: 'string', minLength: 1, maxLength: 200 }
   }
 };
 
@@ -94,7 +97,7 @@ function createApp({ service, logger = true }) {
           copilotId: { type: 'string', minLength: 1, maxLength: 200 },
           idempotencyKey: { type: 'string', minLength: 1, maxLength: 200 },
           name: { type: 'string', minLength: 1, maxLength: 200 },
-          country: { type: 'string', minLength: 2, maxLength: 2, pattern: '^[A-Za-z]{2}$' },
+          country: COUNTRY_SCHEMA,
           city: { type: 'string', minLength: 1, maxLength: 200 },
           keyword: { type: 'string', minLength: 1, maxLength: 300 },
           completionConditions: COMPLETION_CONDITIONS_SCHEMA
@@ -125,7 +128,7 @@ function createApp({ service, logger = true }) {
     schema: {
       querystring: paginatedQuery({
         status: { type: 'string', enum: COPILOT_STATUSES },
-        country: { type: 'string', minLength: 2, maxLength: 2 },
+        country: COUNTRY_SCHEMA,
         city: { type: 'string', minLength: 1, maxLength: 200 },
         keyword: { type: 'string', minLength: 1, maxLength: 300 }
       })
@@ -188,10 +191,21 @@ function createApp({ service, logger = true }) {
   }, async (request) => service.listCopilotStages(request.params.copilotId));
 
   app.get('/copilots/:copilotId/leads', {
-    schema: { params: idParams(), querystring: paginatedQuery() }
+    schema: {
+      params: idParams(),
+      querystring: paginatedQuery({
+        afterEmailId: { type: 'string', pattern: UUID_PATTERN },
+        order: { type: 'string', enum: ['email_id'] }
+      })
+    }
   }, async (request) => {
     const { limit, offset } = parsePagination(request.query);
-    return service.listCopilotLeads(request.params.copilotId, { limit, offset });
+    return service.listCopilotLeads(request.params.copilotId, {
+      limit,
+      offset,
+      afterEmailId: request.query.afterEmailId || null,
+      order: request.query.order || null
+    });
   });
 
   app.get('/copilots/:copilotId/businesses', {

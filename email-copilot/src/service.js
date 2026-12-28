@@ -1,0 +1,530 @@
+'use strict';
+
+const { parseTargetAudience } = require('./scopes');
+const { dedupeKey, deliveryPayload, enrichPayload, chunk, acknowledgement } = require('./leads');
+const { DependencyError } = require('./errors');
+
+const START_STATUSES = new Set(['active', 'running']);
+const STOP_STATUSES = new Set(['stopped', 'paused', 'cancelled', 'canceled', 'inactive', 'disabled', 'archived', 'completed']);
+const PROCESSING_STATUSES = new Set([
+  'running', 'pausing', 'paused', 'draining', 'retrying', 'waiting_for_dependencies', 'blocked', 'completed', 'failed'
+]);
+
+function statusOf(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function backoff(attempt, config) {
+  const delay = Math.min(config.retryMaxDelayMs, config.retryBaseMs * (2 ** Math.max(0, attempt - 1)));
+  return delay;
+}
+
+function createService({
+  repository,
+  remote = null,
+  scheduler = null,
+  extractor = null,
+  config,
+  clock = () => new Date(),
+  logger = null
+}) {
+  let timer = null;
+  let ticking = null;
+
+  function nowDate() {
+    const value = clock();
+    return value instanceof Date ? value : new Date(value);
+  }
+
+  async function anomaly(fields) {
+    await repository.insertAnomaly({ ...fields, now: fields.now || nowDate() });
+  }
+
+  async function syncList(now) {
+    let page;
+    try {
+      page = await remote.listCopilots();
+    } catch (error) {
+      await anomaly({ code: 'remote_list_failed', message: error.message, details: { retryable: true }, now });
+      return { ok: false, reason: error.code || 'list_failed' };
+    }
+    const items = Array.isArray(page?.data) ? page.data : null;
+    if (!items) {
+      await anomaly({ code: 'remote_list_malformed', message: 'GET /copilots did not return a data array', now });
+      return { ok: false, reason: 'malformed' };
+    }
+    const seen = [];
+    for (const item of items) {
+      if (item?.id === undefined || item?.id === null || item.id === '') continue;
+      const externalId = String(item.id);
+      seen.push(externalId);
+      const parsed = parseTargetAudience(item.targetAudience, { externalId });
+      const subscriptionId = item.subscription?.id === undefined || item.subscription?.id === null
+        ? null
+        : String(item.subscription.id);
+      await repository.upsertExternalCopilot({
+        externalId,
+        remoteStatus: item.status || null,
+        searchQuery: parsed.ok ? parsed.searchQuery : null,
+        targetAudience: item.targetAudience || {},
+        subscriptionId,
+        scopeError: parsed.ok ? null : { reason: parsed.reason, details: parsed.details },
+        now
+      });
+      if (item.subscription && subscriptionId) {
+        await repository.upsertSubscription(item.subscription, now);
+      }
+      if (!parsed.ok) {
+        await anomaly({
+          externalId,
+          code: 'malformed_scope',
+          message: parsed.reason,
+          details: parsed.details,
+          now
+        });
+        continue;
+      }
+      if (STOP_STATUSES.has(statusOf(item.status))) {
+        await repository.patchExternal(externalId, { stop: true, remoteStatus: item.status }, now);
+        await stopChildren(externalId, now);
+        continue;
+      }
+      if (!START_STATUSES.has(statusOf(item.status))) continue;
+      for (const scope of parsed.scopes) {
+        await repository.upsertChild(scope, now);
+      }
+    }
+    return { ok: true, seen };
+  }
+
+  async function ensureChildren(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.remoteStoppedAt || !START_STATUSES.has(statusOf(parent.remoteStatus))) continue;
+      const children = await repository.listChildren(parent.externalId);
+      for (const child of children) {
+        if (child.m08CopilotId) continue;
+        try {
+          const created = await scheduler.registerCopilot({
+            copilotId: child.childId,
+            idempotencyKey: child.childId,
+            name: child.city ? `${child.keyword} ${child.city}` : `${child.keyword} ${child.countryCode}`,
+            country: child.countryCode,
+            ...(child.city ? { city: child.city } : {}),
+            keyword: child.keyword,
+            completionConditions: {
+              includeSocial: config.includeSocial,
+              schedulingGroup: child.schedulingGroup
+            }
+          });
+          await repository.updateChild(child.childId, {
+            m08CopilotId: created.copilotId || child.childId,
+            status: 'registered'
+          }, now);
+        } catch (error) {
+          await anomaly({
+            externalId: parent.externalId,
+            childId: child.childId,
+            code: 'm08_register_failed',
+            message: error.message,
+            details: { retryable: true },
+            now
+          });
+        }
+      }
+    }
+  }
+
+  async function pollStatuses(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.completedAnnouncedAt) continue;
+      const last = parent.lastStatusPollAt ? new Date(parent.lastStatusPollAt).getTime() : 0;
+      if (now.getTime() - last < config.statusPollIntervalMs) continue;
+      let body;
+      try {
+        body = await remote.getStatus(parent.externalId);
+      } catch (error) {
+        await repository.patchExternal(parent.externalId, {
+          polled: true,
+          lastError: { code: error.code || 'status_failed', message: error.message }
+        }, now);
+        await anomaly({
+          externalId: parent.externalId,
+          code: error.code === 'DEPENDENCY_TIMEOUT' ? 'remote_status_timeout' : 'remote_status_failed',
+          message: error.message,
+          details: { retryable: true, treatedAsCancellation: false },
+          now
+        });
+        continue;
+      }
+      const remoteStatus = statusOf(body?.status);
+      if (!remoteStatus) {
+        await repository.patchExternal(parent.externalId, { polled: true }, now);
+        await anomaly({
+          externalId: parent.externalId,
+          code: 'remote_status_malformed',
+          message: 'Status response had no status',
+          details: { treatedAsCancellation: false },
+          now
+        });
+        continue;
+      }
+      if (STOP_STATUSES.has(remoteStatus)) {
+        await repository.patchExternal(parent.externalId, { remoteStatus, stop: true, polled: true }, now);
+        await stopChildren(parent.externalId, now);
+      } else if (START_STATUSES.has(remoteStatus)) {
+        await repository.patchExternal(parent.externalId, {
+          remoteStatus, clearStop: true, polled: true
+        }, now);
+        await resumeChildren(parent.externalId, now);
+      } else {
+        await repository.patchExternal(parent.externalId, { remoteStatus, polled: true }, now);
+        await anomaly({
+          externalId: parent.externalId,
+          code: 'remote_status_unrecognized',
+          message: `Unrecognized remote status ${body.status}`,
+          details: { treatedAsCancellation: false },
+          now
+        });
+      }
+    }
+  }
+
+  async function stopChildren(externalId, now) {
+    const children = await repository.listChildren(externalId);
+    for (const child of children) {
+      if (!child.m08CopilotId || child.remotePaused) continue;
+      try {
+        await scheduler.pauseCopilot(child.m08CopilotId);
+        await repository.updateChild(child.childId, { remotePaused: true, status: 'remote_paused' }, now);
+      } catch (error) {
+        await anomaly({
+          externalId, childId: child.childId, code: 'm08_pause_failed', message: error.message, now
+        });
+      }
+    }
+  }
+
+  async function resumeChildren(externalId, now) {
+    const children = await repository.listChildren(externalId);
+    for (const child of children) {
+      if (!child.remotePaused || !child.m08CopilotId) continue;
+      try {
+        await scheduler.resumeCopilot(child.m08CopilotId);
+        await repository.updateChild(child.childId, { remotePaused: false, status: 'registered' }, now);
+      } catch (error) {
+        await anomaly({
+          externalId, childId: child.childId, code: 'm08_resume_failed', message: error.message, now
+        });
+      }
+    }
+  }
+
+  async function announceRunning(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.runningAnnouncedAt || parent.remoteStoppedAt) continue;
+      const children = await repository.listChildren(parent.externalId);
+      let started = false;
+      for (const child of children) {
+        if (!child.m08CopilotId) continue;
+        try {
+          const detail = await scheduler.getCopilot(child.m08CopilotId);
+          if (detail?.startedAt || PROCESSING_STATUSES.has(statusOf(detail?.status))) started = true;
+        } catch (error) {
+          await anomaly({
+            externalId: parent.externalId, childId: child.childId,
+            code: 'm08_status_failed', message: error.message, now
+          });
+        }
+      }
+      if (!started) continue;
+      try {
+        await remote.markRunning(parent.externalId);
+        await repository.patchExternal(parent.externalId, { announceRunning: true }, now);
+      } catch (error) {
+        await anomaly({
+          externalId: parent.externalId, code: 'remote_running_failed', message: error.message, now
+        });
+      }
+    }
+  }
+
+  async function syncChildLeads(child, parent, now) {
+    if (!child.m08CopilotId || child.remotePaused || parent.remoteStoppedAt) return { scanned: 0, inserted: 0, complete: false };
+    const cursor = { ...(child.leadCursor || {}) };
+    let afterEmailId = cursor.afterEmailId || null;
+    let inserted = 0;
+    let scanned = 0;
+    let complete = false;
+    for (let page = 0; page < config.leadPagesPerTick; page += 1) {
+      const result = await scheduler.listLeads(child.m08CopilotId, {
+        limit: config.leadPageSize,
+        afterEmailId
+      });
+      const items = Array.isArray(result?.items) ? result.items : [];
+      for (const lead of items) {
+        scanned += 1;
+        let payload = deliveryPayload(lead, child.sourceQuery);
+        if (!payload) {
+          await anomaly({
+            externalId: parent.externalId,
+            childId: child.childId,
+            code: 'lead_missing_required_fields',
+            message: 'Qualified lead is missing companyName or email',
+            details: { businessId: lead.businessId || null, emailId: lead.emailId || null },
+            now
+          });
+          continue;
+        }
+        if (extractor && lead.businessId && (!payload.phone || !payload.address || !payload.placeId)) {
+          try {
+            const business = await extractor.getBusiness(lead.businessId);
+            payload = enrichPayload(payload, business?.business || business);
+          } catch (error) {
+            await anomaly({
+              externalId: parent.externalId,
+              childId: child.childId,
+              code: 'lead_enrichment_unavailable',
+              message: error.message,
+              details: { businessId: lead.businessId },
+              now
+            });
+          }
+        }
+        const key = dedupeKey({
+          email: payload.email,
+          companyName: payload.companyName,
+          businessId: lead.businessId
+        });
+        const saved = await repository.insertCandidate({
+          externalId: parent.externalId,
+          childId: child.childId,
+          businessId: lead.businessId || null,
+          emailId: lead.emailId || null,
+          dedupeKey: key,
+          companyName: payload.companyName,
+          email: payload.email,
+          payload
+        });
+        if (saved.inserted) inserted += 1;
+      }
+      const last = items[items.length - 1];
+      if (!last || items.length < config.leadPageSize) {
+        complete = true;
+        afterEmailId = null;
+        break;
+      }
+      afterEmailId = result.nextAfterEmailId || last.emailId;
+    }
+    await repository.updateChild(child.childId, {
+      leadCursor: {
+        afterEmailId,
+        scanComplete: complete,
+        scanStartedAt: cursor.scanStartedAt || now.toISOString(),
+        scanFinishedAt: complete ? now.toISOString() : null
+      }
+    }, now);
+    return { scanned, inserted, complete };
+  }
+
+  async function syncLeads(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.remoteStoppedAt) continue;
+      const children = await repository.listChildren(parent.externalId);
+      for (const child of children) {
+        try {
+          await syncChildLeads(child, parent, now);
+        } catch (error) {
+          await anomaly({
+            externalId: parent.externalId,
+            childId: child.childId,
+            code: 'lead_sync_failed',
+            message: error.message,
+            now
+          });
+        }
+      }
+    }
+  }
+
+  async function enqueueBatches(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.remoteStoppedAt) continue;
+      const pending = await repository.listPendingCandidates(parent.externalId, config.deliveryBatchSize);
+      if (!pending.length) continue;
+      const [first] = chunk(pending, config.deliveryBatchSize);
+      if (!first?.length) continue;
+      await repository.createBatch({ externalId: parent.externalId, candidates: first, now });
+    }
+  }
+
+  async function deliverDue(now) {
+    const batches = await repository.listDueBatches(now);
+    for (const batch of batches) {
+      const parent = await repository.getExternalCopilot(batch.externalId);
+      if (parent?.remoteStoppedAt) continue;
+      const leads = batch.requestBody?.leads || [];
+      try {
+        const response = await remote.submitLeads(batch.externalId, leads);
+        const result = acknowledgement(leads.length, response);
+        if (result.accounted) {
+          await repository.saveBatchResult(batch.batchId, {
+            countAttempt: true,
+            status: 'acknowledged',
+            responseBody: response,
+            imported: result.imported,
+            duplicates: result.duplicates,
+            candidateStatus: 'acknowledged'
+          }, now);
+        } else {
+          await repository.saveBatchResult(batch.batchId, {
+            countAttempt: true,
+            status: 'partial',
+            responseBody: response,
+            imported: result.imported,
+            duplicates: result.duplicates,
+            error: { reason: result.reason },
+            candidateStatus: 'held_partial'
+          }, now);
+          await anomaly({
+            externalId: batch.externalId,
+            code: 'delivery_partial',
+            message: result.reason,
+            details: { batchId: batch.batchId, submitted: leads.length, imported: result.imported, duplicates: result.duplicates },
+            now
+          });
+        }
+      } catch (error) {
+        const attempt = batch.attempt + 1;
+        const next = new Date(now.getTime() + backoff(attempt, config));
+        await repository.saveBatchResult(batch.batchId, {
+          countAttempt: true,
+          status: 'retry',
+          error: { message: error.message, code: error.code || 'delivery_failed' },
+          nextAttemptAt: next
+        }, now);
+        await anomaly({
+          externalId: batch.externalId,
+          code: 'delivery_retry',
+          message: error.message,
+          details: { batchId: batch.batchId, attempt, nextAttemptAt: next.toISOString() },
+          now
+        });
+      }
+    }
+  }
+
+  async function maybeComplete(now) {
+    const parents = await repository.listExternalCopilots();
+    for (const parent of parents) {
+      if (parent.completedAnnouncedAt || parent.remoteStoppedAt || !parent.runningAnnouncedAt) continue;
+      const children = await repository.listChildren(parent.externalId);
+      if (!children.length) continue;
+      let allCompleted = true;
+      let latestCompletion = null;
+      for (const child of children) {
+        if (!child.m08CopilotId) {
+          allCompleted = false;
+          break;
+        }
+        const detail = await scheduler.getCopilot(child.m08CopilotId);
+        if (statusOf(detail?.status) !== 'completed') {
+          allCompleted = false;
+          break;
+        }
+        const finished = detail.finishedAt ? new Date(detail.finishedAt).getTime() : now.getTime();
+        latestCompletion = latestCompletion === null ? finished : Math.max(latestCompletion, finished);
+      }
+      if (!allCompleted) continue;
+      const scansReady = children.every((child) => {
+        const cursor = child.leadCursor || {};
+        if (!cursor.scanComplete || !cursor.scanFinishedAt) return false;
+        return new Date(cursor.scanFinishedAt).getTime() >= latestCompletion;
+      });
+      if (!scansReady) {
+        for (const child of children) {
+          const cursor = child.leadCursor || {};
+          if (!cursor.scanComplete || !cursor.scanFinishedAt || new Date(cursor.scanFinishedAt).getTime() < latestCompletion) {
+            await repository.updateChild(child.childId, {
+              leadCursor: { afterEmailId: null, scanComplete: false, scanStartedAt: now.toISOString() }
+            }, now);
+          }
+        }
+        continue;
+      }
+      const blocking = await repository.countBlockingDeliveries(parent.externalId);
+      if (blocking.candidates || blocking.batches) continue;
+      try {
+        await remote.markComplete(parent.externalId);
+        await repository.patchExternal(parent.externalId, { announceComplete: true }, now);
+      } catch (error) {
+        await anomaly({
+          externalId: parent.externalId,
+          code: 'remote_complete_failed',
+          message: error.message,
+          now
+        });
+      }
+    }
+  }
+
+  async function tick({ reason = 'interval' } = {}) {
+    if (ticking) return ticking;
+    ticking = (async () => {
+      const now = nowDate();
+      if (!config.enabled) return { enabled: false, reason };
+      if (!remote || !scheduler) throw new DependencyError('EmailCopilot and M08 clients are required');
+      const listed = await syncList(now);
+      await ensureChildren(now);
+      await pollStatuses(now);
+      await announceRunning(now);
+      await syncLeads(now);
+      await enqueueBatches(now);
+      await deliverDue(now);
+      await maybeComplete(now);
+      await repository.setCheckpoint('last_tick', { reason, at: now.toISOString(), listed: listed.ok }, now);
+      return { enabled: true, reason, listed };
+    })().finally(() => { ticking = null; });
+    return ticking;
+  }
+
+  function start() {
+    if (!config.enabled || timer) return { started: false, enabled: config.enabled };
+    timer = setInterval(() => {
+      tick({ reason: 'interval' }).catch((error) => logger?.error?.({ err: error }, 'EmailCopilot tick failed'));
+    }, config.pollIntervalMs);
+    timer.unref?.();
+    return { started: true, enabled: true };
+  }
+
+  async function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+    if (ticking) await ticking.catch(() => {});
+  }
+
+  async function getHealth() {
+    await repository.ping();
+    return {
+      status: 'ok',
+      service: 'email-copilot',
+      enabled: config.enabled,
+      apiKeyConfigured: Boolean(config.apiKey)
+    };
+  }
+
+  return {
+    tick,
+    start,
+    stop,
+    getHealth,
+    START_STATUSES,
+    STOP_STATUSES
+  };
+}
+
+module.exports = { createService, START_STATUSES, STOP_STATUSES, PROCESSING_STATUSES };

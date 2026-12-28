@@ -1,6 +1,7 @@
 'use strict';
 
 const os = require('node:os');
+const { readDohUrl } = require('./doh-resolver');
 
 function integerEnv(env, name, fallback, minimum, maximum) {
   const raw = env[name];
@@ -72,14 +73,9 @@ function loadConfig(env = process.env) {
     dnsTempTtlSeconds: integerEnv(env, 'EXTRACTOR_DNS_TEMP_TTL_SECONDS', 60, 0, 3600),
     dnsTimeoutMs: integerEnv(env, 'EXTRACTOR_DNS_TIMEOUT_MS', 5000, 100, 60000),
     dohEnabled: booleanEnv(env, 'EXTRACTOR_DOH_ENABLED', true),
-    dohUrl: (() => {
-      const value = env.EXTRACTOR_DOH_URL || 'https://1.1.1.1/dns-query';
-      const parsed = new URL(value);
-      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
-        throw new Error('EXTRACTOR_DOH_URL must be an HTTPS endpoint without credentials or query');
-      }
-      return value;
-    })(),
+    dohUrl: readDohUrl(env, 'EXTRACTOR_DOH_URL', 'https://cloudflare-dns.com/dns-query'),
+    dohSecondaryUrl: readDohUrl(env, 'EXTRACTOR_DOH_SECONDARY_URL', 'https://dns.google/dns-query'),
+    conventionalDnsFallback: booleanEnv(env, 'EXTRACTOR_CONVENTIONAL_DNS_FALLBACK', false),
     dohTimeoutMs: integerEnv(env, 'EXTRACTOR_DOH_TIMEOUT_MS', 4000, 100, 30000),
     validationRetrySeconds: integerEnv(env, 'EXTRACTOR_VALIDATION_RETRY_SECONDS', 300, 0, 86400),
     browserFallback: booleanEnv(env, 'EXTRACTOR_BROWSER_FALLBACK', true),

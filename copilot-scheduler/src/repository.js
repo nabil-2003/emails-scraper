@@ -1640,12 +1640,29 @@ class CopilotSchedulerRepository {
     return result.rows[0].total;
   }
 
-  async listLeadMembers(copilotId, { limit = 100, offset = 0 } = {}) {
+  async listLeadMembers(copilotId, { limit = 100, offset = 0, afterEmailId = null, order = null } = {}) {
     const count = await this.pool.query(
       `SELECT COUNT(*)::int AS total FROM ${SCHEMA}.copilot_lead_members
        WHERE copilot_id = $1`,
       [copilotId]
     );
+    if (order === 'email_id') {
+      const params = [copilotId];
+      let cursorSql = '';
+      if (afterEmailId) {
+        params.push(afterEmailId);
+        cursorSql = ` AND email_id > $${params.length}::uuid`;
+      }
+      params.push(limit);
+      const rows = await this.pool.query(
+        `SELECT * FROM ${SCHEMA}.copilot_lead_members
+         WHERE copilot_id = $1${cursorSql}
+         ORDER BY email_id ASC
+         LIMIT $${params.length}`,
+        params
+      );
+      return { total: count.rows[0].total, items: rows.rows.map(leadMemberToJson) };
+    }
     const rows = await this.pool.query(
       `SELECT * FROM ${SCHEMA}.copilot_lead_members
        WHERE copilot_id = $1

@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { chromiumLaunchOptions, installChromiumSecureDnsPolicy } = require('../../email-extractor/src/doh-resolver');
 
 class ProviderRestrictionError extends Error {
   constructor(message, restriction = 'provider_restriction') {
@@ -37,12 +38,9 @@ class BrowserManager {
   async getBrowser() {
     if (this.browser?.isConnected()) return this.browser;
     if (!this.launching) {
-      this.launching = this.chromium.launch({
-        headless: this.config.headless,
-        ...(this.config.executablePath
-          ? { executablePath: this.config.executablePath }
-          : {})
-      }).then((browser) => {
+      if (this.config.installChromiumDohPolicy !== false) installChromiumSecureDnsPolicy(this.config);
+      const { options } = chromiumLaunchOptions(this.config);
+      this.launching = this.chromium.launch(options).then((browser) => {
         this.browser = browser;
         browser.once('disconnected', () => {
           if (this.browser === browser) this.browser = null;

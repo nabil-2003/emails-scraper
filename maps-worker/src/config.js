@@ -1,5 +1,7 @@
 'use strict';
 
+const { readDohUrl } = require('../../email-extractor/src/doh-resolver');
+
 function integerEnv(env, name, fallback, minimum, maximum) {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
@@ -36,7 +38,11 @@ function loadConfig(env = process.env) {
     navigationAttempts: integerEnv(env, 'MAPS_NAVIGATION_ATTEMPTS', 2, 1, 5),
     headless: booleanEnv(env, 'MAPS_HEADLESS', true),
     executablePath: env.MAPS_CHROMIUM_EXECUTABLE_PATH || undefined,
-    locale: env.MAPS_BROWSER_LOCALE || 'en-US'
+    locale: env.MAPS_BROWSER_LOCALE || 'en-US',
+    dohEnabled: booleanEnv(env, 'MAPS_DOH_ENABLED', true),
+    dohUrl: readDohUrl(env, 'MAPS_DOH_URL', 'https://cloudflare-dns.com/dns-query'),
+    dohSecondaryUrl: readDohUrl(env, 'MAPS_DOH_SECONDARY_URL', 'https://dns.google/dns-query'),
+    conventionalDnsFallback: booleanEnv(env, 'MAPS_CONVENTIONAL_DNS_FALLBACK', false)
   };
 }
 

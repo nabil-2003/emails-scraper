@@ -3,6 +3,33 @@
 const { randomUUID } = require('node:crypto');
 const { ROUTING_KEYS } = require('./constants');
 
+function schedulingGroupOf(copilot) {
+  const raw = copilot?.completionConditions?.schedulingGroup;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 200);
+  return copilot?.copilotId || '';
+}
+
+function pickFairEligible(eligible, groupById, occupiedGroups) {
+  if (!eligible.length) return null;
+  const waitingGroups = new Set(eligible.map((entry) => groupById.get(entry.copilotId)));
+  const yielded = new Set();
+  if (waitingGroups.size > 1) {
+    for (const group of occupiedGroups) {
+      if (waitingGroups.has(group)) yielded.add(group);
+    }
+    for (const entry of eligible) {
+      const group = groupById.get(entry.copilotId);
+      const foreignWaiting = [...waitingGroups].some((item) => item !== group);
+      if (foreignWaiting && entry.copilot?.status === 'paused' &&
+          entry.copilot?.pauseReason === 'round_robin_quantum_expired') {
+        yielded.add(group);
+      }
+    }
+  }
+  const preferred = eligible.filter((entry) => !yielded.has(groupById.get(entry.copilotId)));
+  return preferred[0] || eligible[0];
+}
+
 function ms(value) {
   if (!value) return 0;
   const time = new Date(value).getTime();
@@ -174,6 +201,18 @@ function createScheduler({
     leases = await repository.listActiveLeases();
 
     const queue = await repository.getQueue();
+    const groupById = new Map(queue.map((entry) => [entry.copilotId, schedulingGroupOf(entry.copilot)]));
+    for (const lease of leases) {
+      if (groupById.has(lease.copilotId)) continue;
+      const holder = await repository.getCopilot(lease.copilotId);
+      groupById.set(lease.copilotId, schedulingGroupOf(holder));
+    }
+    const occupiedGroups = new Set(
+      leases
+        .filter((lease) => lease.state === 'active' || lease.state === 'releasing')
+        .map((lease) => groupById.get(lease.copilotId))
+        .filter(Boolean)
+    );
     const activeCopilotIds = new Set(leases.map((lease) => lease.copilotId));
     let eligible = queue.filter((entry) =>
       !activeCopilotIds.has(entry.copilotId) && isEligibleWaiting(entry.copilot, nowDate)
@@ -192,7 +231,7 @@ function createScheduler({
     );
 
     if (eligible.length && availability.available) {
-      const next = eligible[0];
+      const next = pickFairEligible(eligible, groupById, occupiedGroups);
       const acquired = await acquireSlotFor(
         next.copilot,
         availability.slotKey,
@@ -205,7 +244,7 @@ function createScheduler({
     }
 
     if (eligible.length && !availability.available && availability.reason === 'MEMORY_PRESSURE') {
-      const head = eligible[0];
+      const head = pickFairEligible(eligible, groupById, occupiedGroups);
       if (head.copilot.status === 'queued') {
         await repository.transitionCopilot(head.copilotId, 'waiting_for_resources', {
           reason: 'memory_pressure',
@@ -228,20 +267,24 @@ function createScheduler({
       }
     }
 
-    // Conditional round-robin: only preempt when a quantum expired AND another
-    // eligible Copilot is waiting AND all compatible slots are saturated.
-    if (eligible.length) {
-      for (const lease of leases) {
-        if (lease.state !== 'active') continue;
-        if (ms(lease.quantumExpiresAt) > nowDate.getTime()) continue;
-        // A compatible free slot would already have been used above.
+    // Conditional round-robin: preempt only when a quantum expired, slots are
+    // saturated, and a different scheduling group is waiting. Siblings in the
+    // same group do not count as another Copilot and do not end a quantum.
+    for (const lease of leases) {
+      if (lease.state !== 'active') continue;
+      if (ms(lease.quantumExpiresAt) > nowDate.getTime()) continue;
+      const holderGroup = groupById.get(lease.copilotId);
+      const waiter = eligible.find((entry) => groupById.get(entry.copilotId) !== holderGroup);
+      if (waiter) {
         const marked = await repository.markLeaseReleasing({
           leaseId: lease.leaseId,
           reason: 'round_robin_quantum_expired',
           details: {
             quantumStartedAt: lease.quantumStartedAt,
             quantumExpiresAt: lease.quantumExpiresAt,
-            waitingCopilotId: eligible[0].copilotId
+            waitingCopilotId: waiter.copilotId,
+            waitingSchedulingGroup: groupById.get(waiter.copilotId),
+            holderSchedulingGroup: holderGroup
           },
           now: nowDate
         });
@@ -251,38 +294,33 @@ function createScheduler({
             type: 'preemption_requested',
             copilotId: lease.copilotId,
             leaseId: lease.leaseId,
-            waitingCopilotId: eligible[0].copilotId
+            waitingCopilotId: waiter.copilotId
           });
         }
         break;
       }
-    } else {
-      // No eligible Copilot is waiting: never pause; extend the quantum window.
-      for (const lease of leases) {
-        if (lease.state !== 'active') continue;
-        if (ms(lease.quantumExpiresAt) > nowDate.getTime()) continue;
-        const extended = await repository.extendQuantum({
-          leaseId: lease.leaseId,
-          quantumMs: config.quantumMs,
+      const extended = await repository.extendQuantum({
+        leaseId: lease.leaseId,
+        quantumMs: config.quantumMs,
+        now: nowDate
+      });
+      if (extended) {
+        await repository.incrementCounter('quantum_extensions', 1, { now: nowDate });
+        await repository.recordEvent(lease.copilotId, 'copilot.quantum_extended', {
+          message: 'Quantum expired with no other scheduling group waiting; running Copilot continues without pause',
+          details: {
+            leaseId: lease.leaseId,
+            previousQuantumExpiresAt: lease.quantumExpiresAt,
+            quantumExpiresAt: extended.quantumExpiresAt,
+            schedulingGroup: holderGroup
+          },
           now: nowDate
         });
-        if (extended) {
-          await repository.incrementCounter('quantum_extensions', 1, { now: nowDate });
-          await repository.recordEvent(lease.copilotId, 'copilot.quantum_extended', {
-            message: 'Quantum expired with no eligible Copilot waiting; running Copilot continues without pause',
-            details: {
-              leaseId: lease.leaseId,
-              previousQuantumExpiresAt: lease.quantumExpiresAt,
-              quantumExpiresAt: extended.quantumExpiresAt
-            },
-            now: nowDate
-          });
-          actions.push({
-            type: 'quantum_extended',
-            copilotId: lease.copilotId,
-            leaseId: lease.leaseId
-          });
-        }
+        actions.push({
+          type: 'quantum_extended',
+          copilotId: lease.copilotId,
+          leaseId: lease.leaseId
+        });
       }
     }
 
@@ -299,4 +337,4 @@ function createScheduler({
   return { tick, isEligibleWaiting };
 }
 
-module.exports = { createScheduler };
+module.exports = { createScheduler, schedulingGroupOf, pickFairEligible };

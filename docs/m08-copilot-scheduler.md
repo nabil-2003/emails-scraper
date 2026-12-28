@@ -10,6 +10,12 @@ The existing M01–M07 behavior is not modified. The only change outside `copilo
 is the additive `POST /worker/release` endpoint on `maps-worker` (see
 [Outside-M08 change](#outside-m08-change)).
 
+M09 compatibility additions, backward compatible with existing copilots:
+
+- `country` accepts an official country name or ISO code and is stored as ISO alpha-2 via M01 `src/country.js`.
+- `completionConditions.schedulingGroup` is optional. Copilots that set the same group do not preempt one another while another group is waiting. Copilots without a group still rotate as individual copilots.
+- `GET /copilots/:id/leads?order=email_id&afterEmailId=` is a stable keyset view. The default lead order is unchanged.
+
 ## Implemented files
 
 | Path | Responsibility |

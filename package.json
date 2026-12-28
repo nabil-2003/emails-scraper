@@ -33,8 +33,11 @@
     "test:city-live": "node scripts/city-live-check.js",
     "test:live": "node scripts/live-check.js",
     "start:copilot-scheduler": "node copilot-scheduler/src/server.js",
+    "start:email-copilot": "node email-copilot/src/server.js",
     "migrate:copilot-scheduler": "node copilot-scheduler/scripts/migrate.js",
-    "test:copilot-scheduler": "node --test copilot-scheduler/test/*.test.js"
+    "migrate:email-copilot": "node email-copilot/scripts/migrate.js",
+    "test:copilot-scheduler": "node --test copilot-scheduler/test/*.test.js",
+    "test:email-copilot": "node --test email-copilot/test/*.test.js"
   },
   "engines": {
     "node": ">=22"

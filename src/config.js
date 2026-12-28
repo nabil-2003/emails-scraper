@@ -1,5 +1,7 @@
 'use strict';
 
+const { readDohUrl } = require('../email-extractor/src/doh-resolver');
+
 function integerFromEnv(value, fallback, name, minimum, maximum) {
   if (value === undefined || value === '') return fallback;
   const parsed = Number(value);
@@ -7,6 +9,13 @@ function integerFromEnv(value, fallback, name, minimum, maximum) {
     throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
   }
   return parsed;
+}
+
+function booleanFromEnv(value, fallback, name) {
+  if (value === undefined || value === '') return fallback;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  throw new Error(`${name} must be either true or false`);
 }
 
 function loadConfig(env = process.env) {
@@ -64,6 +73,30 @@ function loadConfig(env = process.env) {
       'GEONAMES_RETRY_BASE_MS',
       1,
       60000
+    ),
+    dohEnabled: booleanFromEnv(env.GEONAMES_DOH_ENABLED, true, 'GEONAMES_DOH_ENABLED'),
+    dohUrl: readDohUrl(env, 'GEONAMES_DOH_URL', 'https://cloudflare-dns.com/dns-query'),
+    dohSecondaryUrl: readDohUrl(env, 'GEONAMES_DOH_SECONDARY_URL', 'https://dns.google/dns-query'),
+    conventionalDnsFallback: booleanFromEnv(
+      env.GEONAMES_CONVENTIONAL_DNS_FALLBACK,
+      false,
+      'GEONAMES_CONVENTIONAL_DNS_FALLBACK'
+    ),
+    dohTimeoutMs: integerFromEnv(env.GEONAMES_DOH_TIMEOUT_MS, 4000, 'GEONAMES_DOH_TIMEOUT_MS', 100, 30000),
+    dnsTimeoutMs: integerFromEnv(env.GEONAMES_DNS_TIMEOUT_MS, 5000, 'GEONAMES_DNS_TIMEOUT_MS', 100, 60000),
+    dnsCacheTtlSeconds: integerFromEnv(
+      env.GEONAMES_DNS_CACHE_TTL_SECONDS,
+      3600,
+      'GEONAMES_DNS_CACHE_TTL_SECONDS',
+      0,
+      30 * 24 * 3600
+    ),
+    dnsNegativeTtlSeconds: integerFromEnv(
+      env.GEONAMES_DNS_NEGATIVE_TTL_SECONDS,
+      300,
+      'GEONAMES_DNS_NEGATIVE_TTL_SECONDS',
+      0,
+      7 * 24 * 3600
     )
   };
 }

@@ -1,5 +1,7 @@
 'use strict';
 
+const { createDohBackedFetch } = require('../email-extractor/src/doh-resolver');
+
 class GeoNamesError extends Error {
   constructor(message, options = {}) {
     super(message, { cause: options.cause });
@@ -19,8 +21,9 @@ function isQuotaFailure(message, providerCode, httpStatus) {
     /quota|daily limit|hourly limit|monthly limit|credits exceeded|rate limit/i.test(message);
 }
 
-function createGeoNamesClient(config, fetchImpl = globalThis.fetch, sleep = setTimeout) {
+function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
   if (!config.geonamesUsername) throw new Error('GEONAMES_USERNAME is required');
+  const transport = fetchImpl || createDohBackedFetch(config);
   let nextRequestAt = 0;
 
   async function waitForRateLimit() {
@@ -46,7 +49,7 @@ function createGeoNamesClient(config, fetchImpl = globalThis.fetch, sleep = setT
       if (onRequest) await onRequest();
       let response;
       try {
-        response = await fetchImpl(url, {
+        response = await transport(url, {
           signal: AbortSignal.timeout(config.geonamesTimeoutMs),
           headers: { accept: 'application/json' }
         });
@@ -179,6 +182,10 @@ function createGeoNamesClient(config, fetchImpl = globalThis.fetch, sleep = setT
         totalResultsCount: payload.totalResultsCount,
         places: payload.geonames
       };
+    },
+
+    async close() {
+      if (transport.close) await transport.close();
     }
   };
 }

@@ -17,6 +17,8 @@ flowchart LR
   M03 -. search jobs .-> M04
   M06 -. canonical businesses + websites .-> M07
   M07 --> M08[M08 Copilot Scheduler :3008]
+  M08 --> M09[M09 EmailCopilot :3009]
+  M09 --> EC[EmailCopilot API]
   M08 --> Q[(RabbitMQ)]
   M08 -. orchestrates services .-> M03
   M08 -. orchestrates services .-> M04
@@ -30,6 +32,7 @@ flowchart LR
   M06 --- DB
   M07 --- DB
   M08 --- DB
+  M09 --- DB
 ```
 
 ## Service map
@@ -43,8 +46,9 @@ flowchart LR
 | M06 Deduplication | `deduplication/` | 3006 | Match/merge observations into canonical businesses and websites | `deduplication` |
 | M07 Email Extractor | `email-extractor/` | 3007 | Crawl M06 websites, extract/validate/rank emails, associate with businesses | `email_extractor` |
 | M08 Copilot Scheduler | `copilot-scheduler/` | 3008 | Orchestrates pipeline stages, leases, recovery, RabbitMQ messaging | `copilot_scheduler` |
+| M09 EmailCopilot | `email-copilot/` | 3009 | Maps external Copilots to M08 children and delivers qualified leads | `email_copilot` |
 
-M02 is postponed. M09 is outside scope. Do not launch new Maps searches or resume paused M05 work unless specifically requested.
+M02 is postponed. M09 is the EmailCopilot integration and is disabled until `EMAIL_COPILOT_ENABLED=true`. Do not launch new Maps searches or resume paused M05 work unless specifically requested.
 
 ## Data flow
 
@@ -54,6 +58,7 @@ M02 is postponed. M09 is outside scope. Do not launch new Maps searches or resum
 4. M06 deduplicates observations into businesses and website relationships.
 5. M07 consumes M06 business/website data without modifying M06 records.
 6. M08 schedules and recovers pipeline work; it coordinates the services but does not replace their service-owned data.
+7. M09 maps an external EmailCopilot onto one M08 child per geographic scope and delivers qualified leads. It does not change M07 association logic.
 
 ## Start and inspect
 
@@ -63,9 +68,12 @@ docker compose ps
 curl -fsS http://localhost:3001/health
 curl -fsS http://localhost:3007/health
 curl -fsS http://localhost:3008/health
+curl -fsS http://localhost:3009/health
 ```
 
 PostgreSQL host port is 5433; Compose service hostname is `postgres:5432`. RabbitMQ management is host port 15673. Runtime settings are in `.env.example`; secrets belong in ignored `.env`.
+
+External DNS is DoH-first for M01 GeoNames HTTP, M04/M07 Chromium, and M07 email validation and crawling. Docker internal DNS and localhost resolution stay on the system resolver. See `docs/doh-dns.md`. No migration is required for that change.
 
 Root package scripts are the index for tests and migrations:
 
@@ -87,6 +95,7 @@ Useful docs:
 - `docs/m06-deduplication.md` — canonical businesses and website relationships.
 - `docs/m07-email-extractor.md` — M07 endpoints, behavior, validation, and operating notes.
 - `docs/m08-copilot-scheduler.md` — scheduler workflow and API.
+- `docs/m09-email-copilot.md` — EmailCopilot mapping, delivery, and contract uncertainties.
 - `docs/m06-validation.md` — prior M06 validation notes.
 
 ## M07 resume checklist

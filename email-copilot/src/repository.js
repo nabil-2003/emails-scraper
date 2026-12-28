@@ -1,0 +1,531 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+
+const SCHEMA = 'email_copilot';
+
+function json(value, fallback = {}) {
+  if (value === null || value === undefined) return fallback;
+  return value;
+}
+
+function externalToJson(row) {
+  if (!row) return null;
+  return {
+    externalId: row.external_id,
+    remoteStatus: row.remote_status,
+    searchQuery: row.search_query,
+    targetAudience: json(row.target_audience, {}),
+    subscriptionId: row.subscription_id,
+    runningAnnouncedAt: row.running_announced_at,
+    completedAnnouncedAt: row.completed_announced_at,
+    remoteStoppedAt: row.remote_stopped_at,
+    lastSeenAt: row.last_seen_at,
+    lastStatusPollAt: row.last_status_poll_at,
+    scopeError: row.scope_error,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function childToJson(row) {
+  if (!row) return null;
+  return {
+    childId: row.child_id,
+    externalId: row.external_id,
+    scopeKey: row.scope_key,
+    countryCode: row.country_code,
+    countryInput: row.country_input,
+    city: row.city,
+    cityKey: row.city_key,
+    keyword: row.keyword,
+    sourceQuery: row.source_query,
+    schedulingGroup: row.scheduling_group,
+    m08CopilotId: row.m08_copilot_id,
+    status: row.status,
+    remotePaused: row.remote_paused,
+    leadCursor: json(row.lead_cursor, {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function candidateToJson(row) {
+  if (!row) return null;
+  return {
+    candidateId: row.candidate_id,
+    externalId: row.external_id,
+    childId: row.child_id,
+    businessId: row.business_id,
+    emailId: row.email_id,
+    dedupeKey: row.dedupe_key,
+    companyName: row.company_name,
+    email: row.email,
+    payload: json(row.payload, {}),
+    status: row.status,
+    batchId: row.batch_id,
+    createdAt: row.created_at
+  };
+}
+
+function batchToJson(row) {
+  if (!row) return null;
+  return {
+    batchId: row.batch_id,
+    externalId: row.external_id,
+    attempt: Number(row.attempt || 0),
+    status: row.status,
+    requestBody: json(row.request_body, {}),
+    responseBody: row.response_body,
+    imported: row.imported,
+    duplicates: row.duplicates,
+    error: row.error,
+    nextAttemptAt: row.next_attempt_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    acknowledgedAt: row.acknowledged_at
+  };
+}
+
+class EmailCopilotRepository {
+  constructor(pool) {
+    this.pool = pool;
+  }
+
+  async ping() {
+    await this.pool.query('SELECT 1');
+    return true;
+  }
+
+  async upsertExternalCopilot(record) {
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.external_copilots
+        (external_id, remote_status, search_query, target_audience, subscription_id,
+         last_seen_at, scope_error, updated_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $6)
+       ON CONFLICT (external_id) DO UPDATE SET
+         remote_status = EXCLUDED.remote_status,
+         search_query = COALESCE(EXCLUDED.search_query, ${SCHEMA}.external_copilots.search_query),
+         target_audience = EXCLUDED.target_audience,
+         subscription_id = COALESCE(EXCLUDED.subscription_id, ${SCHEMA}.external_copilots.subscription_id),
+         last_seen_at = EXCLUDED.last_seen_at,
+         scope_error = EXCLUDED.scope_error,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        record.externalId,
+        record.remoteStatus || null,
+        record.searchQuery || null,
+        JSON.stringify(record.targetAudience || {}),
+        record.subscriptionId || null,
+        record.now,
+        record.scopeError ? JSON.stringify(record.scopeError) : null
+      ]
+    );
+    return externalToJson(result.rows[0]);
+  }
+
+  async listExternalCopilots() {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.external_copilots ORDER BY external_id`
+    );
+    return result.rows.map(externalToJson);
+  }
+
+  async getExternalCopilot(externalId) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.external_copilots WHERE external_id = $1`,
+      [externalId]
+    );
+    return externalToJson(result.rows[0]);
+  }
+
+  async patchExternal(externalId, patch, now) {
+    const current = await this.getExternalCopilot(externalId);
+    if (!current) return null;
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.external_copilots SET
+         remote_status = COALESCE($2, remote_status),
+         running_announced_at = CASE WHEN $3::boolean THEN $8 ELSE running_announced_at END,
+         completed_announced_at = CASE WHEN $4::boolean THEN $8 ELSE completed_announced_at END,
+         remote_stopped_at = CASE
+           WHEN $5::boolean THEN $8
+           WHEN $6::boolean THEN NULL
+           ELSE remote_stopped_at END,
+         last_status_poll_at = CASE WHEN $7::boolean THEN $8 ELSE last_status_poll_at END,
+         last_error = COALESCE($9::jsonb, last_error),
+         updated_at = $8
+       WHERE external_id = $1 RETURNING *`,
+      [
+        externalId,
+        patch.remoteStatus || null,
+        Boolean(patch.announceRunning),
+        Boolean(patch.announceComplete),
+        Boolean(patch.stop),
+        Boolean(patch.clearStop),
+        Boolean(patch.polled),
+        now,
+        patch.lastError ? JSON.stringify(patch.lastError) : null
+      ]
+    );
+    return externalToJson(result.rows[0]);
+  }
+
+  async upsertSubscription(subscription, now) {
+    const id = String(subscription.id);
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.subscriptions
+        (subscription_id, plan_id, current_period_start, current_period_end, limits, usage, payload, updated_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8)
+       ON CONFLICT (subscription_id) DO UPDATE SET
+         plan_id = EXCLUDED.plan_id,
+         current_period_start = EXCLUDED.current_period_start,
+         current_period_end = EXCLUDED.current_period_end,
+         limits = EXCLUDED.limits,
+         usage = EXCLUDED.usage,
+         payload = EXCLUDED.payload,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        id,
+        subscription.planId || null,
+        subscription.currentPeriodStart || null,
+        subscription.currentPeriodEnd || null,
+        JSON.stringify(subscription.limits || {}),
+        JSON.stringify(subscription.usage || {}),
+        JSON.stringify(subscription),
+        now
+      ]
+    );
+    return result.rows[0];
+  }
+
+  async listSubscriptions() {
+    const result = await this.pool.query(
+      `SELECT s.*, COALESCE(array_agg(e.external_id) FILTER (WHERE e.external_id IS NOT NULL), '{}') AS external_ids
+       FROM ${SCHEMA}.subscriptions s
+       LEFT JOIN ${SCHEMA}.external_copilots e ON e.subscription_id = s.subscription_id
+       GROUP BY s.subscription_id
+       ORDER BY s.subscription_id`
+    );
+    return result.rows.map((row) => ({
+      subscriptionId: row.subscription_id,
+      planId: row.plan_id,
+      currentPeriodStart: row.current_period_start,
+      currentPeriodEnd: row.current_period_end,
+      limits: json(row.limits, {}),
+      usage: json(row.usage, {}),
+      externalIds: row.external_ids || [],
+      updatedAt: row.updated_at
+    }));
+  }
+
+  async upsertChild(scope, now) {
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.child_copilots
+        (child_id, external_id, scope_key, country_code, country_input, city, city_key,
+         keyword, source_query, scheduling_group, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT (external_id, scope_key) DO UPDATE SET
+         keyword = EXCLUDED.keyword,
+         source_query = EXCLUDED.source_query,
+         scheduling_group = EXCLUDED.scheduling_group,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [
+        scope.childId, scope.externalId, scope.scopeKey, scope.countryCode, scope.countryInput,
+        scope.city, scope.cityKey, scope.keyword, scope.sourceQuery, scope.schedulingGroup, now
+      ]
+    );
+    return childToJson(result.rows[0]);
+  }
+
+  async listChildren(externalId = null) {
+    const params = [];
+    let where = '';
+    if (externalId) {
+      params.push(externalId);
+      where = 'WHERE external_id = $1';
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.child_copilots ${where} ORDER BY external_id, scope_key`,
+      params
+    );
+    return result.rows.map(childToJson);
+  }
+
+  async updateChild(childId, patch, now) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.child_copilots SET
+         m08_copilot_id = COALESCE($2, m08_copilot_id),
+         status = COALESCE($3, status),
+         remote_paused = COALESCE($4, remote_paused),
+         lead_cursor = COALESCE($5::jsonb, lead_cursor),
+         updated_at = $6
+       WHERE child_id = $1 RETURNING *`,
+      [
+        childId,
+        patch.m08CopilotId || null,
+        patch.status || null,
+        patch.remotePaused === undefined ? null : patch.remotePaused,
+        patch.leadCursor ? JSON.stringify(patch.leadCursor) : null,
+        now
+      ]
+    );
+    return childToJson(result.rows[0]);
+  }
+
+  async insertCandidate(record) {
+    const candidateId = record.candidateId || randomUUID();
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.delivery_candidates
+        (candidate_id, external_id, child_id, business_id, email_id, dedupe_key,
+         company_name, email, payload, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, 'pending')
+       ON CONFLICT (external_id, dedupe_key) DO NOTHING
+       RETURNING *`,
+      [
+        candidateId, record.externalId, record.childId, record.businessId || null,
+        record.emailId || null, record.dedupeKey, record.companyName, record.email,
+        JSON.stringify(record.payload)
+      ]
+    );
+    return { inserted: Boolean(result.rows[0]), candidate: candidateToJson(result.rows[0]) };
+  }
+
+  async listPendingCandidates(externalId, limit = 100) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.delivery_candidates
+       WHERE external_id = $1 AND status = 'pending'
+       ORDER BY created_at, candidate_id
+       LIMIT $2`,
+      [externalId, limit]
+    );
+    return result.rows.map(candidateToJson);
+  }
+
+  async createBatch({ batchId = randomUUID(), externalId, candidates, now }) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const requestBody = { leads: candidates.map((item) => item.payload) };
+      const inserted = await client.query(
+        `INSERT INTO ${SCHEMA}.delivery_batches
+          (batch_id, external_id, status, request_body, next_attempt_at)
+         VALUES ($1, $2, 'pending', $3::jsonb, $4) RETURNING *`,
+        [batchId, externalId, JSON.stringify(requestBody), now]
+      );
+      for (const candidate of candidates) {
+        await client.query(
+          `UPDATE ${SCHEMA}.delivery_candidates
+           SET status = 'batched', batch_id = $2, updated_at = $3
+           WHERE candidate_id = $1 AND status = 'pending'`,
+          [candidate.candidateId, batchId, now]
+        );
+      }
+      await client.query('COMMIT');
+      return batchToJson(inserted.rows[0]);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listDueBatches(now) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.delivery_batches
+       WHERE status IN ('pending', 'retry')
+         AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+       ORDER BY created_at, batch_id`,
+      [now]
+    );
+    return result.rows.map(batchToJson);
+  }
+
+  async saveBatchResult(batchId, patch, now) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `UPDATE ${SCHEMA}.delivery_batches SET
+           attempt = attempt + $2,
+           status = $3,
+           response_body = $4::jsonb,
+           imported = $5,
+           duplicates = $6,
+           error = $7::jsonb,
+           next_attempt_at = $8,
+           acknowledged_at = CASE WHEN $3 = 'acknowledged' THEN $9 ELSE acknowledged_at END,
+           updated_at = $9
+         WHERE batch_id = $1 RETURNING *`,
+        [
+          batchId,
+          patch.countAttempt ? 1 : 0,
+          patch.status,
+          patch.responseBody ? JSON.stringify(patch.responseBody) : null,
+          patch.imported ?? null,
+          patch.duplicates ?? null,
+          patch.error ? JSON.stringify(patch.error) : null,
+          patch.nextAttemptAt || null,
+          now
+        ]
+      );
+      if (patch.candidateStatus) {
+        await client.query(
+          `UPDATE ${SCHEMA}.delivery_candidates
+           SET status = $2, updated_at = $3
+           WHERE batch_id = $1`,
+          [batchId, patch.candidateStatus, now]
+        );
+      }
+      await client.query('COMMIT');
+      return batchToJson(result.rows[0]);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async countBlockingDeliveries(externalId) {
+    const result = await this.pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_candidates
+          WHERE external_id = $1 AND status <> 'acknowledged') AS candidates,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_batches
+          WHERE external_id = $1 AND status <> 'acknowledged') AS batches`,
+      [externalId]
+    );
+    return {
+      candidates: result.rows[0].candidates,
+      batches: result.rows[0].batches
+    };
+  }
+
+  async listBatches(externalId) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.delivery_batches WHERE external_id = $1 ORDER BY created_at, batch_id`,
+      [externalId]
+    );
+    return result.rows.map(batchToJson);
+  }
+
+  async listCandidates(externalId) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.delivery_candidates WHERE external_id = $1 ORDER BY created_at, candidate_id`,
+      [externalId]
+    );
+    return result.rows.map(candidateToJson);
+  }
+
+  async insertAnomaly({ externalId = null, childId = null, code, message = null, details = {}, now }) {
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.anomalies (external_id, child_id, code, message, details, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING anomaly_id`,
+      [externalId, childId, code, message, JSON.stringify(details || {}), now]
+    );
+    return { anomalyId: Number(result.rows[0].anomaly_id), code };
+  }
+
+  async listAnomalies({ externalId = null, limit = 100, offset = 0 } = {}) {
+    const params = [];
+    let where = '';
+    if (externalId) {
+      params.push(externalId);
+      where = 'WHERE external_id = $1';
+    }
+    const rows = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.anomalies ${where}
+       ORDER BY anomaly_id DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset]
+    );
+    return rows.rows.map((row) => ({
+      anomalyId: Number(row.anomaly_id),
+      externalId: row.external_id,
+      childId: row.child_id,
+      code: row.code,
+      message: row.message,
+      details: json(row.details, {}),
+      createdAt: row.created_at
+    }));
+  }
+
+  async setCheckpoint(key, cursor, now) {
+    await this.pool.query(
+      `INSERT INTO ${SCHEMA}.checkpoints (checkpoint_key, cursor, updated_at)
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (checkpoint_key) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = EXCLUDED.updated_at`,
+      [key, JSON.stringify(cursor || {}), now]
+    );
+  }
+
+  async getCheckpoint(key) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.checkpoints WHERE checkpoint_key = $1`,
+      [key]
+    );
+    if (!result.rows[0]) return null;
+    return { checkpointKey: key, cursor: json(result.rows[0].cursor, {}), updatedAt: result.rows[0].updated_at };
+  }
+
+  async metrics() {
+    const result = await this.pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.external_copilots) AS parents,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.child_copilots) AS children,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_candidates WHERE status = 'pending') AS pending_candidates,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_candidates WHERE status = 'acknowledged') AS acknowledged_candidates,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_batches WHERE status = 'partial') AS partial_batches,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_batches WHERE status IN ('pending', 'retry')) AS retryable_batches,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.external_copilots WHERE remote_stopped_at IS NOT NULL) AS remote_stops,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.external_copilots WHERE running_announced_at IS NOT NULL) AS running_announced,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.external_copilots WHERE completed_announced_at IS NOT NULL) AS completed_announced,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.subscriptions) AS subscriptions`
+    );
+    return result.rows[0];
+  }
+}
+
+async function runMigrations(pool) {
+  const directory = path.join(__dirname, '..', 'db', 'migrations');
+  const files = (await fs.readdir(directory)).filter((file) => file.endsWith('.sql')).sort();
+  const client = await pool.connect();
+  try {
+    await client.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
+    await client.query(
+      `CREATE TABLE IF NOT EXISTS ${SCHEMA}.schema_migrations (
+         version TEXT PRIMARY KEY,
+         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+       )`
+    );
+    for (const file of files) {
+      const version = file.replace(/\.sql$/, '');
+      const applied = await client.query(
+        `SELECT 1 FROM ${SCHEMA}.schema_migrations WHERE version = $1`,
+        [version]
+      );
+      if (applied.rowCount) continue;
+      const sql = await fs.readFile(path.join(directory, file), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query(`INSERT INTO ${SCHEMA}.schema_migrations (version) VALUES ($1)`, [version]);
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    }
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { EmailCopilotRepository, runMigrations, SCHEMA };

@@ -2,6 +2,7 @@
 
 const { chromium } = require('playwright');
 const { detectRestriction } = require('./fetcher');
+const { chromiumLaunchOptions, installChromiumSecureDnsPolicy } = require('./doh-resolver');
 
 class BrowserManager {
   constructor({ config, guard, chromiumImpl = chromium, logger = null }) {
@@ -17,13 +18,9 @@ class BrowserManager {
   async getBrowser() {
     if (this.browser?.isConnected()) return this.browser;
     if (!this.launching) {
-      this.launching = this.chromium.launch({
-        headless: this.config.browserHeadless,
-        args: ['--disable-dev-shm-usage'],
-        ...(this.config.chromiumExecutablePath
-          ? { executablePath: this.config.chromiumExecutablePath }
-          : {})
-      }).then((browser) => {
+      if (this.config.installChromiumDohPolicy !== false) installChromiumSecureDnsPolicy(this.config);
+      const { options } = chromiumLaunchOptions(this.config, ['--disable-dev-shm-usage']);
+      this.launching = this.chromium.launch(options).then((browser) => {
         this.browser = browser;
         browser.once('disconnected', () => {
           if (this.browser === browser) this.browser = null;

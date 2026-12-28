@@ -20,7 +20,11 @@ GEONAMES_BASE_URL=https://secure.geonames.org
 GEONAMES_USERNAME=
 GEONAMES_PAGE_SIZE=1000
 GEONAMES_MAX_START_ROW=5000
+GEONAMES_DOH_ENABLED=true
+GEONAMES_CONVENTIONAL_DNS_FALLBACK=false
 ```
+
+GeoNames HTTP requests keep the configured hostname and normal TLS verification. External DNS uses Cloudflare DoH, then Google DoH. Resolver addresses are pinned only for those DoH endpoints. Conventional external DNS is disabled unless `GEONAMES_CONVENTIONAL_DNS_FALLBACK=true`. Docker and localhost names are unchanged. See `docs/doh-dns.md`.
 
 The corresponding partition capacity is 6,000 rows per provider query. This is a GeoNames pagination constraint, not a country/location cap. The service subdivides administrative or geographic queries that exceed it. Request rate and retry behavior are configurable through `.env.example`.
 
@@ -202,7 +206,7 @@ The real integration command creates the three requested country plans, the Casa
 
 ## Google Maps Worker — Microservice 04
 
-The independent Playwright/Fastify worker runs on port `3004`. It claims jobs from Microservice 03, opens Google Maps in headless Chromium, continuously extracts visible result cards while scrolling the virtualized feed, and persists each listing in the `maps_worker` PostgreSQL schema. It does not crawl business websites or extract email addresses. No CAPTCHA, unusual-traffic screen, or access restriction is bypassed; the affected job is reported as blocked/failed with partial data retained.
+The independent Playwright/Fastify worker runs on port `3004`. It claims jobs from Microservice 03, opens Google Maps in headless Chromium, continuously extracts visible result cards while scrolling the virtualized feed, and persists each listing in the `maps_worker` PostgreSQL schema. It does not crawl business websites or extract email addresses. Headless mode launches full Chromium with secure DNS (Cloudflare, then Google) rather than `chrome-headless-shell`. No CAPTCHA, unusual-traffic screen, or access restriction is bypassed; the affected job is reported as blocked/failed with partial data retained.
 
 Start the worker after PostgreSQL and Search Planner are available:
 
@@ -271,4 +275,4 @@ Validation covers syntax, IDN/Punycode domains, DNS/MX, implicit mail routing, n
 
 Create jobs with `POST /extraction/jobs` (`mode` `incremental`/`backfill`, optional `batchSize`, `idempotencyKey`, and `filters` for country/city/businessId/websiteId/sourceSessionId/domain/includeSocial/refresh). Inspect with `GET /extraction/jobs/:jobId`, `/metrics`, `/anomalies`, and control with `/pause` and `/resume`. Query `GET /websites`, `/websites/:websiteId/emails`, `/emails`, `/emails/:emailId`, `/businesses/:businessId/emails`, `/leads`, `/anomalies`, and `/metrics`. Website/page tasks are persisted in PostgreSQL with leases, retry backoff, pause/resume/restart recovery, and bounded concurrency pools (default HTTP 20, browser 2, DNS 20) plus per-domain pacing and adaptive backoff.
 
-Full API, configuration, ranking, security and schema details are in [`docs/m07-email-extractor.md`](docs/m07-email-extractor.md); Marrakech validation is in [`docs/m07-validation.md`](docs/m07-validation.md). Run `npm run test:email-extractor` (with `DATABASE_URL` for PostgreSQL/service integration tests). M07 stops before M08/M09 and EmailCopilot delivery.
+Full API, configuration, ranking, security and schema details are in [`docs/m07-email-extractor.md`](docs/m07-email-extractor.md); Marrakech validation is in [`docs/m07-validation.md`](docs/m07-validation.md). Run `npm run test:email-extractor` (with `DATABASE_URL` for PostgreSQL/service integration tests). M07 association logic is unchanged by M09. EmailCopilot delivery is documented in [`docs/m09-email-copilot.md`](docs/m09-email-copilot.md).

@@ -8,6 +8,7 @@ RUN npm ci --omit=dev
 COPY db ./db
 COPY scripts ./scripts
 COPY src ./src
+COPY email-extractor/src/doh-resolver.js ./email-extractor/src/doh-resolver.js
 
 ENV NODE_ENV=production
 EXPOSE 3001

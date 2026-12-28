@@ -139,7 +139,7 @@ test('REST validation, conflict mapping, unknown routes, and completion endpoint
   assert.equal(missingKeyword.json().error, 'VALIDATION_ERROR');
 
   const badCountry = await app.inject({
-    method: 'POST', url: '/copilots', payload: { country: 'MAR', keyword: 'dentist' }
+    method: 'POST', url: '/copilots', payload: { country: 'ZZZ', keyword: 'dentist' }
   });
   assert.equal(badCountry.statusCode, 400);
   assert.equal(badCountry.json().error, 'VALIDATION_ERROR');

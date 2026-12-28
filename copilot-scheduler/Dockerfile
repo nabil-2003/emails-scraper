@@ -5,6 +5,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
+COPY src/country.js ./src/country.js
 COPY copilot-scheduler ./copilot-scheduler
 
 ENV NODE_ENV=production

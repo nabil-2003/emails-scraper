@@ -41,6 +41,7 @@ async function main() {
       app.log.info({ signal }, 'Shutting down');
       await app.close();
       await service.shutdown();
+      if (geonames.close) await geonames.close();
       await pool.end();
       process.exit(0);
     };

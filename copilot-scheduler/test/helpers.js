@@ -752,10 +752,16 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       return enumerate(state.leadMembers.values()).filter((row) => row.copilotId === copilotId).length;
     },
 
-    async listLeadMembers(copilotId, { limit = 100, offset = 0 } = {}) {
+    async listLeadMembers(copilotId, { limit = 100, offset = 0, afterEmailId = null, order = null } = {}) {
       const items = enumerate(state.leadMembers.values())
-        .filter((row) => row.copilotId === copilotId)
-        .sort((a, b) => b.qualityScore - a.qualityScore || a.businessId.localeCompare(b.businessId) || a.emailId.localeCompare(b.emailId));
+        .filter((row) => row.copilotId === copilotId);
+      if (order === 'email_id') {
+        const keyed = items
+          .filter((row) => !afterEmailId || row.emailId > afterEmailId)
+          .sort((a, b) => a.emailId.localeCompare(b.emailId));
+        return { total: items.length, items: clone(keyed.slice(0, limit)) };
+      }
+      items.sort((a, b) => b.qualityScore - a.qualityScore || a.businessId.localeCompare(b.businessId) || a.emailId.localeCompare(b.emailId));
       return { total: items.length, items: clone(items.slice(offset, offset + limit)) };
     },
 

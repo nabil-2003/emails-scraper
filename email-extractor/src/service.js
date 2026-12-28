@@ -170,6 +170,7 @@ class ExtractionService {
       if (this.ownsFetcher && this.fetcher?.close) {
         await this.fetcher.close().catch(() => {});
       }
+      if (this.dnsResolver?.close) await this.dnsResolver.close().catch(() => {});
     }
   }
 

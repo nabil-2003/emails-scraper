@@ -139,19 +139,27 @@ class SsrfGuard {
   }
 }
 
+function createGuardedLookup(guard) {
+  return function lookup(hostname, options, callback) {
+    if (typeof options === 'function') {
+      callback = options;
+      options = {};
+    }
+    guard.lookupSafe(hostname, options || {}).then((addresses) => {
+      if (options && options.all) {
+        callback(null, addresses.map((item) => ({ address: item.address, family: item.family })));
+        return;
+      }
+      callback(null, addresses[0].address, addresses[0].family);
+    }).catch((error) => callback(error));
+  };
+}
+
 function createSafeDispatcher(guard, { connectTimeoutMs = 10000 } = {}) {
   const agent = new Agent({
     connect: {
       timeout: connectTimeoutMs,
-      lookup(hostname, options, callback) {
-        guard.lookupSafe(hostname, options || {}).then((addresses) => {
-          if (options && options.all) {
-            callback(null, addresses.map((item) => ({ address: item.address, family: item.family })));
-            return;
-          }
-          callback(null, addresses[0].address, addresses[0].family);
-        }).catch((error) => callback(error));
-      }
+      lookup: createGuardedLookup(guard)
     }
   });
   return agent;
@@ -161,6 +169,7 @@ module.exports = {
   SsrfError,
   SsrfGuard,
   createSafeDispatcher,
+  createGuardedLookup,
   isPublicAddress,
   isLiteralIp,
   stripBrackets

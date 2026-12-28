@@ -9,6 +9,7 @@ const { createCheckpointManager } = require('./checkpoints');
 const { createPipeline } = require('./pipeline');
 const { createRecovery } = require('./recovery');
 const { createMessaging } = require('./messaging');
+const { normalizeCountry: normalizeCountryCode } = require('../../src/country');
 const { ROUTING_KEYS, TERMINAL_STATUSES } = require('./constants');
 const {
   AppError,
@@ -27,7 +28,11 @@ function nowDate(value) {
 
 function normalizeCountry(value) {
   if (typeof value !== 'string') return value;
-  return value.trim().toUpperCase();
+  try {
+    return normalizeCountryCode(value);
+  } catch (error) {
+    throw new ValidationError(error.message);
+  }
 }
 
 function normalizeOptionalText(value) {
@@ -772,16 +777,19 @@ function createService({
     };
   }
 
-  async function listCopilotLeads(copilotId, { limit = 100, offset = 0 } = {}) {
+  async function listCopilotLeads(copilotId, { limit = 100, offset = 0, afterEmailId = null, order = null } = {}) {
     await requireCopilot(copilotId);
-    const page = await repository.listLeadMembers(copilotId, { limit, offset });
+    const page = await repository.listLeadMembers(copilotId, { limit, offset, afterEmailId, order });
+    const keyset = order === 'email_id';
+    const last = page.items[page.items.length - 1];
     return {
       copilotId,
       total: page.total,
       limit,
-      offset,
+      offset: keyset ? 0 : offset,
       items: page.items,
-      nextOffset: offset + page.items.length < page.total ? offset + page.items.length : null
+      nextOffset: keyset ? null : (offset + page.items.length < page.total ? offset + page.items.length : null),
+      nextAfterEmailId: keyset && last ? last.emailId : null
     };
   }
 
