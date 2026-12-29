@@ -351,3 +351,17 @@ test('mock backend rejects a missing bearer token', async () => {
   assert.equal(response.status, 401);
   assert.equal(mock.state.unauthorized, 1);
 });
+
+test('paused parent stops existing children even when its target audience is malformed and status polling fails', async () => {
+  const harness = createHarness({ copilots: [{ id: 42, status: 'running', targetAudience: {
+    searchQuery: 'Dentist', locations: [{ country: 'MA', city: 'Casablanca' }]
+  } }] });
+  await harness.service.tick();
+  const children = await harness.repository.listChildren('42');
+  harness.mock.setCopilots([{ id: 42, status: 'paused', targetAudience: null }]);
+  harness.mock.failRoute('/status', { status: 503, body: { message: 'unavailable' } });
+  await harness.service.tick();
+  assert.deepEqual(harness.scheduler.calls.pause, children.map(child => child.m08CopilotId));
+  assert.equal(harness.scheduler.calls.register.length, children.length);
+  assert.equal(harness.scheduler.calls.resume.length, 0);
+});

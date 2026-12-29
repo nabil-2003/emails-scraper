@@ -437,11 +437,47 @@ class MapsWorkerRepository {
     );
   }
 
+  async detailWorkPredicate() {
+    const ownership = await this.pool.query(`SELECT
+      to_regclass('copilot_scheduler.copilots') IS NOT NULL AS copilots,
+      to_regclass('copilot_scheduler.copilot_pipeline_stages') IS NOT NULL AS stages`);
+    if (!ownership.rows[0]?.copilots && !ownership.rows[0]?.stages) return 'TRUE';
+    if (!ownership.rows[0]?.copilots || !ownership.rows[0]?.stages) throw new Error('Scheduler ownership schema is incomplete');
+    // Detail enrichment outlives the discovery lease. Its authorization follows
+    // the owning Copilot, including M05 zone plans, rather than the Maps slot.
+    return `NOT EXISTS (
+      SELECT 1 FROM maps_worker.detail_task_members m
+      JOIN copilot_scheduler.copilot_pipeline_stages s ON
+        (s.stage = 'search_plan' AND s.external_id = m.plan_id::text)
+        OR (s.stage = 'coverage' AND EXISTS (
+          SELECT 1 FROM coverage_engine.zones z
+          WHERE z.coverage_id::text = s.external_id AND z.plan_id = m.plan_id))
+      JOIN copilot_scheduler.copilots c ON c.copilot_id = s.copilot_id
+      WHERE m.task_id = t.task_id AND (c.user_paused OR c.cancel_requested
+        OR c.status IN ('blocked', 'failed', 'cancelled'))
+    )`;
+  }
+
+  async isDetailTaskRunnable(taskId) {
+    const predicate = await this.detailWorkPredicate();
+    const result = await this.pool.query(`SELECT task_id FROM maps_worker.detail_tasks t
+      WHERE t.task_id = $1 AND ${predicate}`, [taskId]);
+    return result.rows.length > 0;
+  }
+
+  async detailTasksForPlans(planIds) {
+    const result = await this.pool.query(`SELECT DISTINCT task_id FROM maps_worker.detail_task_members
+      WHERE plan_id = ANY($1::uuid[])`, [planIds]);
+    return result.rows.map(row => row.task_id);
+  }
+
   async claimDetailTasks(workerId, limit, leaseSeconds) {
+    const predicate = await this.detailWorkPredicate();
     const result = await this.pool.query(
       `WITH candidates AS (
-         SELECT task_id FROM ${SCHEMA}.detail_tasks
+         SELECT task_id FROM ${SCHEMA}.detail_tasks t
          WHERE status IN ('pending', 'retry_pending') AND next_attempt_at <= NOW()
+           AND ${predicate}
          ORDER BY next_attempt_at ASC, created_at ASC, task_id ASC
          FOR UPDATE SKIP LOCKED
          LIMIT $3

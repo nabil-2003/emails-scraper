@@ -112,6 +112,7 @@ function createClients({ config, fetchImpl = globalThis.fetch, logger = null }) 
       `/worker/detail/metrics${queryString({ planId })}`),
     start: (planId) =>
       request('maps-worker', workerBase, 'POST', '/worker/start', { body: { planId } }),
+    pauseDetails: (planIds) => request('maps-worker', workerBase, 'POST', '/worker/detail/pause', { body: { planIds } }),
     pause: () => request('maps-worker', workerBase, 'POST', '/worker/pause'),
     resume: () => request('maps-worker', workerBase, 'POST', '/worker/resume'),
     release: (planId = undefined) =>

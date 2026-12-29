@@ -144,7 +144,8 @@ function createWorkerService({
       lastError: null
     });
     await browserManager.interruptActivePages();
-    await detailWorker?.pause();
+    if (detailWorker?.pausePlans && state.planId) await detailWorker.pausePlans([state.planId]);
+    else await detailWorker?.pause();
     return getStatus();
   }
 
@@ -190,6 +191,9 @@ function createWorkerService({
     activeExecutionId = null;
     currentJob = null;
     pauseRequested = false;
+    // The detail queue has independent ownership and must keep polling after
+    // a restart from a paused discovery assignment.
+    await detailWorker?.start?.();
     logger?.info?.({ planId: releasingPlanId, executionId: releasingExecutionId }, 'Maps Worker released active slot');
     return getStatus();
   }
@@ -281,6 +285,7 @@ function createWorkerService({
         }
       }
 
+      if (pauseRequested || stopping) continue;
       const claimed = await planner.claimJobs(planId, state.workerId, retryFailed);
       retryFailed = false;
       retryFailedOnStart = false;
@@ -620,6 +625,7 @@ function createWorkerService({
       repository.listBusinesses(executionId, limit, offset),
     shutdown,
     enqueueHistoricalDetails,
+    pauseDetails: async (planIds) => detailWorker?.pausePlans(planIds),
     getDetailMetrics: (filters) => repository.getDetailMetrics(filters),
     WorkerServiceError
   };

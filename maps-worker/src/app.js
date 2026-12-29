@@ -56,6 +56,11 @@ function createApp({ repository, planner, service, logger = true }) {
     }
     return service.release(planId);
   });
+  app.post('/worker/detail/pause', {
+    schema: { body: { type: 'object', additionalProperties: false, required: ['planIds'],
+      properties: { planIds: { type: 'array', minItems: 1, items: { type: 'string', pattern: UUID_PATTERN } } } } }
+  }, async request => service.pauseDetails(request.body.planIds));
+
   app.get('/worker/detail/metrics', async (request) => service.getDetailMetrics({
     planId: request.query.planId || null,
     searchJobId: request.query.searchJobId || null,

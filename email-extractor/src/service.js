@@ -301,6 +301,9 @@ class ExtractionService {
   }
 
   async resumeJob(jobId) {
+    // Never replace an aborted control while its old tasks still own slots.
+    const previous = this.jobLoops.get(jobId);
+    if (previous && this.jobControls.get(jobId)?.abort.signal.aborted) await previous;
     const resumed = await this.repository.resumeJob(jobId);
     if (!resumed) return null;
     const control = this.jobControls.get(jobId);
@@ -394,6 +397,7 @@ class ExtractionService {
           const current = await this.repository.getJob(jobId);
           if (!current || current.status !== 'running') { crawling = false; return []; }
           await this.repository.reclaimExpiredTasks(jobId);
+          if (stopped()) return [];
           return this.repository.claimWebsiteTasks(jobId, slots, this.config.workerId, this.leaseSeconds);
         },
         acquireSlot: async () => {
@@ -591,6 +595,7 @@ class ExtractionService {
           task.task_id, this.config.workerId, this.leaseSeconds, task.lease_generation
         );
         if (!owned) return;
+        if (control.paused || control.abort.signal.aborted) continue;
         const pageTask = await this.repository.claimNextPageTask(
           task.task_id, this.config.workerId, this.leaseSeconds
         );

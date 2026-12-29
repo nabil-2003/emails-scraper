@@ -588,6 +588,7 @@ class EmailExtractorRepository {
       `WITH candidates AS (
          SELECT task_id FROM ${SCHEMA}.website_tasks
          WHERE job_id = $1
+           AND EXISTS (SELECT 1 FROM ${SCHEMA}.jobs j WHERE j.job_id = $1 AND j.status = 'running')
            AND ((status = 'pending' AND next_attempt_at <= NOW())
                 OR (status = 'deferred' AND next_attempt_at <= NOW()))
          ORDER BY ${WEBSITE_CLAIM_ORDER}
@@ -783,8 +784,9 @@ class EmailExtractorRepository {
   async claimNextPageTask(websiteTaskId, workerId, leaseSeconds) {
     const result = await this.pool.query(
       `WITH candidate AS (
-         SELECT page_task_id FROM ${SCHEMA}.page_tasks
-         WHERE website_task_id = $1 AND status = 'pending' AND next_attempt_at <= NOW()
+         SELECT page_task_id FROM ${SCHEMA}.page_tasks pt
+         WHERE website_task_id = $1
+           AND EXISTS (SELECT 1 FROM ${SCHEMA}.jobs j WHERE j.job_id = pt.job_id AND j.status = 'running') AND status = 'pending' AND next_attempt_at <= NOW()
          ORDER BY priority DESC, depth ASC, created_at ASC, page_task_id ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1

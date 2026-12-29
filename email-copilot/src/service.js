@@ -74,6 +74,11 @@ function createService({
       if (item.subscription && subscriptionId) {
         await repository.upsertSubscription(item.subscription, now);
       }
+      if (STOP_STATUSES.has(statusOf(item.status))) {
+        await repository.patchExternal(externalId, { stop: true, remoteStatus: item.status }, now);
+        await stopChildren(externalId, now);
+        continue;
+      }
       if (!parsed.ok) {
         await anomaly({
           externalId,
@@ -82,11 +87,6 @@ function createService({
           details: parsed.details,
           now
         });
-        continue;
-      }
-      if (STOP_STATUSES.has(statusOf(item.status))) {
-        await repository.patchExternal(externalId, { stop: true, remoteStatus: item.status }, now);
-        await stopChildren(externalId, now);
         continue;
       }
       if (!START_STATUSES.has(statusOf(item.status))) continue;
@@ -193,8 +193,8 @@ function createService({
 
   async function stopChildren(externalId, now) {
     const children = await repository.listChildren(externalId);
-    for (const child of children) {
-      if (!child.m08CopilotId || child.remotePaused) continue;
+    await Promise.all(children.map(async child => {
+      if (!child.m08CopilotId || child.remotePaused) return;
       try {
         await scheduler.pauseCopilot(child.m08CopilotId);
         await repository.updateChild(child.childId, { remotePaused: true, status: 'remote_paused' }, now);
@@ -203,7 +203,7 @@ function createService({
           externalId, childId: child.childId, code: 'm08_pause_failed', message: error.message, now
         });
       }
-    }
+    }));
   }
 
   async function resumeChildren(externalId, now) {

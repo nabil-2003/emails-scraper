@@ -89,8 +89,8 @@ test('claims are atomic, bounded, and recoverable without deleting the queue', a
   });
   await repository.claimDetailTasks('worker-1', 2, 120);
   await repository.recoverDetailLeases({ workerId: 'worker-1', force: true });
-  assert.match(sql[0], /FOR UPDATE SKIP LOCKED/);
-  assert.match(sql[1], /status = 'running'/);
+  assert.match(sql[1], /FOR UPDATE SKIP LOCKED/);
+  assert.match(sql[2], /status = 'running'/);
   assert.doesNotMatch(sql.join('\n'), /DELETE/i);
 });
 

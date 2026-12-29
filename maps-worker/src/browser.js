@@ -151,6 +151,7 @@ async function runGoogleMapsSearch({
   onScroll,
   shouldPause
 }) {
+  if (shouldPause()) throw new SearchInterruptedError();
   let session;
   try {
     session = await browserManager.createPage();
@@ -195,6 +196,7 @@ async function runGoogleMapsSearch({
   });
 
   try {
+    if (shouldPause()) throw new SearchInterruptedError();
     await page.goto(buildMapsSearchUrl(job), { waitUntil: 'domcontentloaded' });
     await rejectOptionalConsent(page);
     await waitForInitialState(page, config.loadingTimeoutMs);

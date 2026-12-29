@@ -142,6 +142,8 @@ function createService({
   }
 
   async function applyEnrichmentResult(copilot, result, now) {
+    const current = await repository.getCopilot(copilot.copilotId);
+    if (current?.userPaused || current?.cancelRequested || result.status === 'paused') return;
     if (result.status === 'completed') {
       await repository.transitionCopilot(copilot.copilotId, 'completed', {
         reason: result.completionReason, patch: { completionType: result.completionType,
@@ -304,6 +306,9 @@ function createService({
       });
       return;
     }
+
+    const afterAdvance = await repository.getCopilot(copilot.copilotId);
+    if (afterAdvance?.userPaused || afterAdvance?.cancelRequested || result.status === 'paused') return;
 
     if (result.status === 'completed') {
       const released = await pipeline.releaseDiscovery(copilot, lease, now, result);
@@ -983,10 +988,13 @@ function createService({
       );
     }
     if (copilot.status === 'pausing') {
+      await repository.updateCopilot(copilotId, { userPaused: true }, { now: clock.now() });
+      await pipeline.pauseExternalWork(copilot, clock.now());
       return { ...copilot, accepted: true };
     }
     if (copilot.status === 'paused' && copilot.userPaused) {
       await repository.removeFromQueue(copilotId);
+      await pipeline.pauseExternalWork(copilot, clock.now());
       return { ...copilot, accepted: true };
     }
     const now = clock.now();
@@ -1002,6 +1010,7 @@ function createService({
           details: { leaseId: lease.leaseId },
           now
         });
+        await pipeline.pauseExternalWork(updated, now);
         return { ...updated, accepted: true, leaseId: lease.leaseId };
       }
       const marked = await repository.markLeaseReleasing({
@@ -1012,6 +1021,7 @@ function createService({
         now
       });
       const updated = marked?.copilot || await requireCopilot(copilotId);
+      await pipeline.pauseExternalWork(updated, now);
       return { ...updated, accepted: true, leaseId: lease.leaseId };
     }
     await repository.clearBlockingConditions(copilotId, { now });
@@ -1031,6 +1041,7 @@ function createService({
       now
     });
     await repository.removeFromQueue(copilotId);
+    await pipeline.pauseExternalWork(updated, now);
     await repository.incrementCounter('copilots_paused', 1, { now });
     return { ...updated, accepted: true };
   }

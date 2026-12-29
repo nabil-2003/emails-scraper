@@ -237,10 +237,32 @@ function createPipeline({
     };
   }
 
+  async function assertWorkAllowed(copilotId) {
+    const current = await repository.getCopilot(copilotId);
+    if (!current || current.userPaused || current.cancelRequested || ['pausing', 'cancelled'].includes(current.status)) {
+      const error = new Error('Copilot work is paused');
+      error.code = 'COPILOT_PAUSED';
+      throw error;
+    }
+  }
+
+  async function guardedResume(copilotId, resume, pause) {
+    await assertWorkAllowed(copilotId);
+    const result = await resume();
+    const current = await repository.getCopilot(copilotId);
+    if (current?.userPaused || current?.cancelRequested) {
+      await pause();
+      await assertWorkAllowed(copilotId);
+    }
+    return result;
+  }
+
   async function runStage(copilotId, stage, now, fn) {
     try {
+      await assertWorkAllowed(copilotId);
       return await fn();
     } catch (error) {
+      if (error.code === 'COPILOT_PAUSED') return { status: 'paused' };
       const classified = classifyError(error);
       logger?.warn?.({ copilotId, stage, err: error, classified }, 'Pipeline stage failed');
       if (classified.retryable) {
@@ -294,6 +316,7 @@ function createPipeline({
     if (job.externalId && !['requested', 'ambiguous'].includes(job.status)) {
       return job;
     }
+    await assertWorkAllowed(copilotId);
     let body;
     try {
       body = await invoke(job.requestPayload || requestPayload);
@@ -306,13 +329,22 @@ function createPipeline({
       throw error;
     }
     const mapped = interpret(body, job.requestPayload || requestPayload);
-    return repository.updateExternalJob(job.externalJobId, {
+    const saved = await repository.updateExternalJob(job.externalJobId, {
       externalId: mapped.externalId,
       status: mapped.status || 'running',
       result: mapped.result || {},
       lastError: null,
       attemptCount: job.attemptCount + 1
     }, { now });
+    const current = await repository.getCopilot(copilotId);
+    if (current?.userPaused || current?.cancelRequested) {
+      if (['extraction', 'deduplication'].includes(stage)) await pauseActiveJobForStage(copilotId, stage, now);
+      else if (kind === 'm05.coverage' && saved.externalId) await clients.coverage.pause(saved.externalId);
+      else if (kind === 'm04.execution') await pauseExternalWork(current, now);
+      else if (stage === 'search_plan' && saved.externalId) await clients.planner.pausePlan(saved.externalId);
+      await assertWorkAllowed(copilotId);
+    }
+    return saved;
   }
 
   async function pollExternalJob(job, now, poll, summarize, mapStatus) {
@@ -586,7 +618,7 @@ function createPipeline({
     let plan = await clients.planner.getPlan(planId);
     if (plan.status === 'paused') {
       if (cp.resumeRequestedForAttempt !== stage.attemptCount) {
-        await clients.planner.resumePlan(planId);
+        await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
         await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
           ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
         }, now);
@@ -601,7 +633,7 @@ function createPipeline({
     if (plan.status === 'failed') {
       if (cp.resumeRequestedForAttempt !== stage.attemptCount) {
         try {
-          await clients.planner.resumePlan(planId);
+          await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
           await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
             ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
           }, now);
@@ -675,7 +707,7 @@ function createPipeline({
   // Helpers for M04/M05 and active jobs
   // -------------------------------------------------------------------------
 
-  async function startWorkerForPlan(planId, now) {
+  async function startWorkerForPlan(planId, now, copilotId) {
     const status = await clients.mapsWorker.status();
     if (status.active && status.planId === planId) {
       return status;
@@ -687,7 +719,7 @@ function createPipeline({
       );
     }
     try {
-      return await clients.mapsWorker.start(planId);
+      return await guardedResume(copilotId, () => clients.mapsWorker.start(planId), () => clients.mapsWorker.release(planId));
     } catch (error) {
       if (error instanceof DependencyError && error.httpStatusCode === 409 &&
           error.dependsOnCode === 'WORKER_ALREADY_ACTIVE') {
@@ -704,50 +736,54 @@ function createPipeline({
     }
   }
 
+  async function activeJobsForStage(copilotId, stageName) {
+    // The durable ledger is authoritative; the cursor can be lost or contain
+    // several parallel batches. Never stop only activeJobId.
+    return (await listAllPages((limit, offset) => repository.listExternalJobs(
+      copilotId, { stage: stageName, limit, offset })))
+      .filter(job => job.externalId && ['requested', 'ambiguous', 'running', 'paused', 'queued', 'pending'].includes(job.status));
+  }
+
   async function pauseActiveJobForStage(copilotId, stageName, now) {
-    const stage = await repository.getStage(copilotId, stageName);
-    const activeJobId = stage?.checkpoint?.activeJobId;
-    if (!activeJobId) return false;
-    const job = await repository.getExternalJob(activeJobId);
-    if (!job || !job.externalId || !['requested', 'running', 'paused'].includes(job.status)) return false;
-    try {
-      if (stageName === 'deduplication') {
-        await clients.deduplication.pauseJob(job.externalId);
-      } else if (stageName === 'extraction') {
-        await clients.extractor.pauseJob(job.externalId);
+    const jobs = await activeJobsForStage(copilotId, stageName);
+    const results = await Promise.allSettled(jobs.map(async job => {
+      try {
+        await clients[stageName === 'extraction' ? 'extractor' : 'deduplication'].pauseJob(job.externalId);
+        await repository.updateExternalJob(job.externalJobId, { status: 'paused' }, { now });
+        return true;
+      } catch (error) {
+        if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
+        return false;
       }
-      await repository.updateExternalJob(job.externalJobId, { status: 'paused' }, { now });
-      return true;
-    } catch (error) {
-      if (error instanceof DependencyError && error.httpStatusCode === 409) return false;
-      throw error;
-    }
+    }));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    return results.some(result => result.value === true);
   }
 
   async function resumeActiveJobForStage(copilotId, stageName, now) {
-    const stage = await repository.getStage(copilotId, stageName);
-    const activeJobId = stage?.checkpoint?.activeJobId;
-    if (!activeJobId) return false;
-    const job = await repository.getExternalJob(activeJobId);
-    if (!job || !job.externalId) return false;
-    if (job.status !== 'paused') return false;
-    try {
-      if (stageName === 'deduplication') {
-        await clients.deduplication.resumeJob(job.externalId);
-      } else if (stageName === 'extraction') {
-        await clients.extractor.resumeJob(job.externalId);
+    let changed = false;
+    for (const job of await activeJobsForStage(copilotId, stageName)) {
+      if (job.status !== 'paused') continue;
+      await assertWorkAllowed(copilotId);
+      try {
+        await guardedResume(copilotId,
+          () => clients[stageName === 'extraction' ? 'extractor' : 'deduplication'].resumeJob(job.externalId),
+          () => clients[stageName === 'extraction' ? 'extractor' : 'deduplication'].pauseJob(job.externalId));
+        await repository.updateExternalJob(job.externalJobId, { status: 'running' }, { now });
+        changed = true;
+      } catch (error) {
+        if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
       }
-      await repository.updateExternalJob(job.externalJobId, { status: 'running' }, { now });
-      return true;
-    } catch (error) {
-      if (error instanceof DependencyError && error.httpStatusCode === 409) return false;
-      throw error;
     }
+    return changed;
   }
 
   async function releaseActiveJobs(copilotId, now) {
-    await pauseActiveJobForStage(copilotId, 'deduplication', now);
-    await pauseActiveJobForStage(copilotId, 'extraction', now);
+    const results = await Promise.allSettled(['deduplication', 'extraction'].map(stage =>
+      pauseActiveJobForStage(copilotId, stage, now)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
 
   // -------------------------------------------------------------------------
@@ -816,9 +852,9 @@ function createPipeline({
     }
 
     if (coverage.status === 'running' || coverage.status === 'queued' || coverage.status === 'pending') {
-      await clients.coverage.resume(coverageId);
+      await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
       if (cp.workerReleased) {
-        await clients.coverage.resume(coverageId);
+        await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
         await setWorkState(copilot.copilotId, { workerReleased: false }, now);
       }
       const updated = await updateStageProgress(copilot.copilotId, 'coverage', {
@@ -839,7 +875,7 @@ function createPipeline({
     if (coverage.status === 'paused') {
       if (copilot.status === 'running' || copilot.status === 'draining') {
         try {
-          await clients.coverage.resume(coverageId);
+          await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
@@ -856,11 +892,11 @@ function createPipeline({
     if (coverage.status === 'failed') {
       if (cp.retryCoverageResume) {
         try {
-          await clients.coverage.resume(coverageId);
+          await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
-        if (planId) await startWorkerForPlan(planId, now);
+        if (planId) await startWorkerForPlan(planId, now, copilot.copilotId);
         const updated = await updateStageProgress(copilot.copilotId, 'coverage', {
           status: 'running',
           checkpoint: { ...cp, coverageId, planId, coverageMetrics, retryCoverageResume: false },
@@ -937,14 +973,14 @@ function createPipeline({
       try {
         const plan = await clients.planner.getPlan(planId);
         if (['paused', 'failed'].includes(plan.status)) {
-          try { await clients.planner.resumePlan(planId); } catch (error) {
+          try { await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId)); } catch (error) {
             if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
           }
         }
       } catch (error) {
         if (!(error instanceof DependencyError && error.httpStatusCode === 404)) throw error;
       }
-      await startWorkerForPlan(planId, now);
+      await startWorkerForPlan(planId, now, copilot.copilotId);
       stage = await repository.updateStage(copilot.copilotId, 'coverage', {
         status: 'running',
         checkpoint: { ...cp, executionRetryPending: false }
@@ -967,7 +1003,7 @@ function createPipeline({
         requestPayload: { planId },
         correlationId: null,
         now,
-        invoke: () => startWorkerForPlan(planId, now),
+        invoke: () => startWorkerForPlan(planId, now, copilot.copilotId),
         interpret: (body) => ({
           externalId: body.currentExecutionId || body.planId || planId,
           status: body.status === 'blocked' || body.status === 'failed' ? 'blocked' : 'running',
@@ -998,7 +1034,7 @@ function createPipeline({
     if (plan.status === 'paused' || plan.status === 'failed') {
       if (cp.resumeRequestedForAttempt !== stage.attemptCount) {
         try {
-          await clients.planner.resumePlan(planId);
+          await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
@@ -1049,7 +1085,7 @@ function createPipeline({
     if (metrics.pendingJobs > 0 || metrics.runningJobs > 0 || activeWorkerForPlan) {
       if (!activeWorkerForPlan && ['paused', 'failed', 'interrupted', 'idle', 'running'].includes(worker.status) &&
           metrics.pendingJobs + metrics.runningJobs > 0 && !worker.active) {
-        await startWorkerForPlan(planId, now);
+        await startWorkerForPlan(planId, now, copilot.copilotId);
       }
       const updated = await updateStageProgress(copilot.copilotId, 'coverage', {
         status: 'running',
@@ -1255,7 +1291,7 @@ function createPipeline({
   }
 
   async function advanceDeduplication(copilot, stage, context, now) {
-    const { inputCount, detailCompleted = 0, detailOutstanding = 0, executionTerminal, coverageId, planId } = context;
+    const { inputCount, detailCompleted = 0, detailOutstanding = 0, detailFailed = 0, executionTerminal, coverageId, planId } = context;
     await refreshBusinessMembers(copilot, coverageId, planId, now);
     if (isStageDone(stage)) return { status: 'done', stage };
     let cp = stage.checkpoint || {};
@@ -1292,8 +1328,9 @@ function createPipeline({
           return { status: 'active', stage };
         }
         if (cp.dedupResumePending) {
+          await assertWorkAllowed(copilot.copilotId);
           try {
-            await clients.deduplication.resumeJob(job.externalId);
+            await guardedResume(copilot.copilotId, () => clients.deduplication.resumeJob(job.externalId), () => clients.deduplication.pauseJob(job.externalId));
           } catch (error) {
             if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
           }
@@ -1301,8 +1338,9 @@ function createPipeline({
           job = await repository.updateExternalJob(job.externalJobId, { status: 'running' }, { now });
         }
         if (job.status === 'paused' && copilot.status !== 'paused') {
+          await assertWorkAllowed(copilot.copilotId);
           try {
-            await clients.deduplication.resumeJob(job.externalId);
+            await guardedResume(copilot.copilotId, () => clients.deduplication.resumeJob(job.externalId), () => clients.deduplication.pauseJob(job.externalId));
             job = await repository.updateExternalJob(job.externalJobId, { status: 'running' }, { now });
           } catch (error) {
             if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
@@ -1371,7 +1409,7 @@ function createPipeline({
       const finalized = cp.finalized === true;
       const updated = await markStageDone(copilot.copilotId, 'deduplication', {
         now,
-        stageStatus: Number(cp.anomalies || 0) > 0 ? 'completed_with_anomalies' : 'completed',
+        stageStatus: detailFailed > 0 || Number(cp.anomalies || 0) > 0 ? 'completed_with_anomalies' : 'completed',
         checkpoint: { ...cp, finalized: true },
         eventType: 'copilot.deduplication_completed',
         message: `Deduplication completed after ${completedWaves} wave(s)`,
@@ -1486,8 +1524,9 @@ function createPipeline({
         });
       } else {
         if (cp.extractionResumePending || job.status === 'paused') {
+          await assertWorkAllowed(copilot.copilotId);
           try {
-            await clients.extractor.resumeJob(job.externalId);
+            await guardedResume(copilot.copilotId, () => clients.extractor.resumeJob(job.externalId), () => clients.extractor.pauseJob(job.externalId));
           } catch (error) {
             if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
           }
@@ -1645,7 +1684,7 @@ function createPipeline({
         const plan = await clients.planner.getPlan(planId);
         if (['paused', 'failed'].includes(plan.status)) {
           try {
-            await clients.planner.resumePlan(planId);
+            await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
           } catch (error) {
             if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
           }
@@ -1653,24 +1692,24 @@ function createPipeline({
       }
       if (['paused', 'failed'].includes(coverage.status)) {
         try {
-          await clients.coverage.resume(coverageId);
+          await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
       }
       if (!['converged', 'blocked'].includes(coverage.status)) {
-        await clients.coverage.resume(coverageId);
+        await guardedResume(copilot.copilotId, () => clients.coverage.resume(coverageId), () => clients.coverage.pause(coverageId));
       }
     } else if (!copilot.city && planId && !isStageDone(coverageStage)) {
       const plan = await clients.planner.getPlan(planId);
       if (['paused', 'failed'].includes(plan.status)) {
-        try { await clients.planner.resumePlan(planId); } catch (error) {
+        try { await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId)); } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
       }
       const pending = Number(plan.pendingJobs || 0) + Number(plan.runningJobs || 0);
       if (pending > 0 || Number(plan.failedJobs || 0) > 0) {
-        await startWorkerForPlan(planId, now);
+        await startWorkerForPlan(planId, now, copilot.copilotId);
       }
     }
     await resumeActiveJobForStage(copilot.copilotId, 'deduplication', now);
@@ -1990,6 +2029,41 @@ function createPipeline({
   // Completion and top-level advance
   // -------------------------------------------------------------------------
 
+  async function pauseExternalWork(copilot, nowInput) {
+    const now = nowDate(nowInput);
+    const stages = stageMap(await repository.getStages(copilot.copilotId));
+    const planId = stages.search_plan?.externalId || stages.search_plan?.checkpoint?.planId;
+    const coverageId = stages.coverage?.checkpoint?.coverageMode === 'm05'
+      ? (stages.coverage.externalId || stages.coverage.checkpoint.coverageId) : null;
+    const stops = [releaseActiveJobs(copilot.copilotId, now)];
+    if (coverageId && !isStageDone(stages.coverage)) stops.push(clients.coverage.pause(coverageId));
+    if (planId && !isStageDone(stages.coverage)) stops.push(clients.planner.pausePlan(planId));
+    stops.push((async () => {
+      const plans = new Set(planId ? [planId] : []);
+      if (coverageId) {
+        const coverage = await clients.coverage.get(coverageId);
+        for (const id of Object.values(coverage.city_data?.plans || coverage.cityData?.plans || {})) if (id) plans.add(id);
+      }
+      const scopedStops = [];
+      if (plans.size && clients.mapsWorker.pauseDetails) scopedStops.push(clients.mapsWorker.pauseDetails([...plans]));
+      scopedStops.push((async () => {
+        const worker = await clients.mapsWorker.status();
+        if (plans.has(worker.planId)) {
+          if (worker.active) await clients.mapsWorker.pause();
+          await clients.mapsWorker.release(worker.planId);
+        }
+      })());
+      const scopedResults = await Promise.allSettled(scopedStops);
+      const failure = scopedResults.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    })());
+    // Attempt every stop even if another downstream service is unavailable.
+    const results = await Promise.allSettled(stops);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    await setWorkState(copilot.copilotId, { needsResume: true }, now);
+  }
+
   async function stopExternalWork(copilot, nowInput) {
     const now = nowDate(nowInput);
     const stages = stageMap(await repository.getStages(copilot.copilotId));
@@ -2055,8 +2129,12 @@ function createPipeline({
     if (['completed', 'failed', 'cancelled'].includes(copilot.status)) {
       return { status: 'terminal', copilot };
     }
+    if (copilot.userPaused || copilot.cancelRequested || copilot.status === 'pausing' || (copilot.status === 'paused' && !enrichmentOnly)) return { status: 'paused' };
     const stages = stageMap(await repository.getStages(copilotId));
-    if (!enrichmentOnly) await performResume(copilot, stages, now);
+    if (!enrichmentOnly) {
+      try { await performResume(copilot, stages, now); }
+      catch (error) { if (error.code === 'COPILOT_PAUSED') return { status: 'paused' }; throw error; }
+    }
 
     const freshStages = stageMap(await repository.getStages(copilotId));
 
@@ -2081,7 +2159,7 @@ function createPipeline({
     const coverage = enrichmentOnly ? { status: 'active', stage: freshStages.coverage } : await runStage(copilotId, 'coverage', now, () =>
       advanceCoverage(copilot, freshStages.coverage, freshStages, now)
     );
-    if (['retry', 'blocked', 'failed'].includes(coverage.status)) {
+    if (['retry', 'blocked', 'failed', 'paused'].includes(coverage.status)) {
       return coverage;
     }
     freshStages.coverage = coverage.stage || freshStages.coverage;
@@ -2113,18 +2191,29 @@ function createPipeline({
       Number(item.running || 0) + Number(item.retrying || 0), 0);
     const detailBlocked = detailMetrics.reduce((sum, item) => sum + Number(item.blocked || 0), 0);
     const detailFailed = detailMetrics.reduce((sum, item) => sum + Number(item.failed || 0), 0);
-    if (detailBlocked || detailFailed) {
+    if (detailBlocked) {
       return markStageBlocked(copilotId, 'deduplication', {
-        code: detailBlocked ? 'DETAIL_TASKS_BLOCKED' : 'DETAIL_TASKS_FAILED',
-        message: 'M05 detail tasks are blocked or failed',
+        code: 'DETAIL_TASKS_BLOCKED',
+        message: 'M04 detail tasks are blocked by the provider',
         details: { blocked: detailBlocked, failed: detailFailed }, now
       });
+    }
+
+    if (detailFailed) {
+      const previous = (await repository.getCheckpoint(copilotId, 'detail_failures'))?.cursor || {};
+      if (previous.failed !== detailFailed) {
+        await repository.addAnomaly(copilotId, { stage: 'deduplication', code: 'DETAIL_TASKS_FAILED',
+          message: 'M04 detail tasks failed; continuing with persisted business data',
+          details: { failed: detailFailed, planIds: detailPlanIds }, now });
+        await repository.setCheckpoint(copilotId, 'detail_failures', { failed: detailFailed }, { now });
+      }
     }
 
     const dedupContext = {
       inputCount,
       detailCompleted,
       detailOutstanding,
+      detailFailed,
       executionTerminal: coverageDone,
       coverageId,
       planId
@@ -2132,7 +2221,7 @@ function createPipeline({
     const dedup = await runStage(copilotId, 'deduplication', now, () =>
       advanceDeduplication(copilot, freshStages.deduplication, dedupContext, now)
     );
-    if (['retry', 'blocked', 'failed'].includes(dedup.status)) {
+    if (['retry', 'blocked', 'failed', 'paused'].includes(dedup.status)) {
       return dedup;
     }
     freshStages.deduplication = dedup.stage || freshStages.deduplication;
@@ -2149,7 +2238,7 @@ function createPipeline({
     const extraction = await runStage(copilotId, 'extraction', now, () =>
       advanceExtraction(copilot, freshStages.extraction, extractionContext, now)
     );
-    if (['retry', 'blocked', 'failed'].includes(extraction.status)) {
+    if (['retry', 'blocked', 'failed', 'paused'].includes(extraction.status)) {
       return extraction;
     }
     freshStages.extraction = extraction.stage || freshStages.extraction;
@@ -2255,6 +2344,7 @@ function createPipeline({
     releaseDiscovery,
     handleReleasing,
     stopExternalWork,
+    pauseExternalWork,
     completionStatus,
     operationKey,
     stageOrder,

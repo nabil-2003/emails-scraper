@@ -57,6 +57,7 @@ function createDetailWorker({
   let active = 0;
   let pumpPromise = null;
   let pollTimer = null;
+  const activeTasks = new Map();
   const stats = { startedAt: null, completed: 0, navigationFailures: 0, cacheHits: 0 };
   const workerId = () => config.workerId;
 
@@ -95,12 +96,27 @@ function createDetailWorker({
     return snapshot();
   }
 
-  function pause() {
+  async function cancelTasks(entries) {
+    for (const entry of entries) entry.cancelled = true;
+    await Promise.all(entries.map(entry => entry.session?.close?.()));
+    await Promise.allSettled(entries.map(entry => entry.promise));
+  }
+
+  async function pause() {
     paused = true;
+    if (pumpPromise) await pumpPromise;
+    await cancelTasks([...activeTasks.values()]);
+  }
+
+  async function pausePlans(planIds) {
+    const ids = new Set(await repository.detailTasksForPlans(planIds));
+    await cancelTasks([...activeTasks.entries()].filter(([id]) => ids.has(id)).map(([, entry]) => entry));
+    return snapshot();
   }
 
   async function resume() {
     if (config.detailEnabled === false) return snapshot();
+    if (!running) return start();
     paused = false;
     stopping = false;
     running = true;
@@ -115,6 +131,7 @@ function createDetailWorker({
     paused = true;
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
+    await pause();
     if (browserManager?.interruptDetailPages) await browserManager.interruptDetailPages();
     if (pumpPromise) await pumpPromise.catch(() => {});
     if (releaseLeases) await repository.releaseDetailLeases?.(workerId()).catch(() => {});
@@ -131,7 +148,10 @@ function createDetailWorker({
         if (!claimed.length) return;
         for (const task of claimed) {
           active += 1;
-          void runTask(task).finally(() => {
+          const entry = { cancelled: paused || stopping, session: null, promise: null };
+          activeTasks.set(task.task_id, entry);
+          entry.promise = runTask(task, entry).finally(() => {
+            activeTasks.delete(task.task_id);
             active = Math.max(0, active - 1);
             if (running && !paused && !stopping) void pump();
           });
@@ -143,20 +163,34 @@ function createDetailWorker({
     return pumpPromise;
   }
 
-  async function runTask(task) {
+  async function runTask(task, entry) {
     let session;
     try {
-      if (paused || stopping) {
+      if (entry.cancelled || paused || stopping || (repository.isDetailTaskRunnable && !await repository.isDetailTaskRunnable(task.task_id))) {
         await repository.releaseDetailTask(task.task_id, { workerId: workerId(), leaseGeneration: task.lease_generation });
         return;
       }
       session = await browserManager.borrowDetailPage();
+      entry.session = session;
+      if (entry.cancelled || paused || stopping || (repository.isDetailTaskRunnable && !await repository.isDetailTaskRunnable(task.task_id))) {
+        await session.close?.();
+        await repository.releaseDetailTask(task.task_id, { workerId: workerId(), leaseGeneration: task.lease_generation });
+        return;
+      }
       const result = await navigate({ page: session.page, task, config });
+      if (entry.cancelled || paused || stopping) {
+        await repository.releaseDetailTask(task.task_id, { workerId: workerId(), leaseGeneration: task.lease_generation });
+        return;
+      }
       if (result.status === 'retry_pending' || result.failureReason === 'timeout' || result.failureReason === 'navigation_failure' || result.failureReason === 'incomplete') {
         stats.navigationFailures += 1;
       }
       await finishTask(task, result);
     } catch (error) {
+      if (entry.cancelled || paused || stopping) {
+        await repository.releaseDetailTask(task.task_id, { workerId: workerId(), leaseGeneration: task.lease_generation });
+        return;
+      }
       stats.navigationFailures += 1;
       logger?.warn?.({ err: error, taskId: task.task_id }, 'Detail enrichment failed');
       await finishTask(task, {
@@ -196,11 +230,15 @@ function createDetailWorker({
       workerId: workerId(),
       leaseGeneration: task.lease_generation
     });
+    if (status === 'failed' || status === 'blocked') {
+      logger?.warn?.({ taskId: task.task_id, status, attempts, failureReason: result.failureReason,
+        message: result.message || null }, 'Detail enrichment reached a terminal failure');
+    }
     if (status === 'website_found' || status === 'website_absent') stats.completed += 1;
-    if (status === 'blocked') pause();
+    if (status === 'blocked') paused = true;
   }
 
-  return { start, pause, resume, stop, pump, snapshot, selectClaimCandidates };
+  return { start, pause, pausePlans, resume, stop, pump, snapshot, selectClaimCandidates };
 }
 
 module.exports = { createDetailWorker, navigateDetailPage, selectClaimCandidates };
