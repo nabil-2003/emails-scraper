@@ -146,7 +146,7 @@ test('normalizes bounds and splits antimeridian and longest-axis boxes', () => {
   assert.equal(splitBounds({ north: 1, south: 1, east: 1, west: 1 }), null);
 });
 
-test('GeoNames uses searchJSON, configured page size and startRow', async () => {
+test('GeoNames uses searchJSON, configured page size and startRow', async (t) => {
   let requested;
   const client = createGeoNamesClient({
     ...providerConfig,
@@ -165,7 +165,7 @@ test('GeoNames uses searchJSON, configured page size and startRow', async () => 
     }), { status: 200 });
   });
 
-  test('GeoNames city detail and children calls use their REST endpoints and page parameters', async () => {
+  await t.test('GeoNames city detail and children calls use their REST endpoints and page parameters', async () => {
     const requested = [];
     const client = createGeoNamesClient(providerConfig, async (url) => {
       const parsed = new URL(url);
@@ -281,7 +281,7 @@ test('health endpoint reports database outage and credential state', async (t) =
     logger: false
   });
 
-  test('city route accepts only city and country inputs', async (t) => {
+  await t.test('city route accepts only city and country inputs', async (t) => {
     const app = createApp({
       repository: { ping: async () => {} },
       service: {
