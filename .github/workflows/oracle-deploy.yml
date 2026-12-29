@@ -91,6 +91,8 @@ jobs:
           ssh -i "$HOME/.ssh/oracle.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$ORACLE_USER@$ORACLE_HOST" "DEPLOY_SHA=$GITHUB_SHA bash -se" <<'REMOTE'
           set -eu
+          deployment_complete=false
+          trap 'if [ "$deployment_complete" != true ]; then echo "Deployment script incomplete" >&2; exit 1; fi' EXIT
           cd /home/opc/emails-scraper
           test "$(git branch --show-current)" = main
           test -z "$(git status --porcelain --untracked-files=no)" || {
@@ -102,14 +104,14 @@ jobs:
           docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
           test "$(df -Pk . | awk 'NR == 2 { print $4 }')" -ge 5242880
 
-          git fetch origin main
+          git fetch origin main </dev/null
           test "$(git rev-parse origin/main)" = "$DEPLOY_SHA"
-          git merge --ff-only origin/main
-          docker compose config --quiet
+          git merge --ff-only origin/main </dev/null
+          docker compose config --quiet </dev/null
 
-          docker compose up -d --wait --wait-timeout 120 postgres rabbitmq
-          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery >/dev/null
-          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null
+          docker compose up -d --wait --wait-timeout 120 postgres rabbitmq </dev/null
+          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery </dev/null >/dev/null
+          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping </dev/null >/dev/null
 
           umask 077
           backup_dir=/home/opc/backups/emails-scraper
@@ -117,13 +119,13 @@ jobs:
           backup_file="$backup_dir/$(date -u +%Y%m%dT%H%M%SZ)-$DEPLOY_SHA.dump"
           docker compose exec -T postgres sh -c \
             'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -U geographic -d geographic_discovery -Fc' \
-            > "$backup_file"
+            </dev/null > "$backup_file"
           test -s "$backup_file"
           docker compose exec -T postgres pg_restore -l < "$backup_file" >/dev/null
 
           app_services='geographic-discovery search-planner maps-worker coverage-engine deduplication email-extractor copilot-scheduler email-copilot'
-          docker compose build $app_services
-          docker compose up -d --no-deps --no-build $app_services
+          docker compose build $app_services </dev/null
+          docker compose up -d --no-deps --no-build $app_services </dev/null
           for port in 3001 3003 3004 3005 3006 3007 3008 3009; do
             healthy=false
             for attempt in $(seq 1 24); do
@@ -136,6 +138,7 @@ jobs:
             done
             test "$healthy" = true || { echo "Health check failed on port $port" >&2; exit 1; }
           done
-          bash scripts/validate-infrastructure.sh
+          bash scripts/validate-infrastructure.sh </dev/null
+          deployment_complete=true
           echo "Application deployment healthy at $DEPLOY_SHA; database and RabbitMQ volumes were preserved."
           REMOTE
