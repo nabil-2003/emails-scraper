@@ -30,8 +30,8 @@ const {
 const runId = `${Date.now()}_${process.pid}`;
 const dbName = `m09_validation_${runId}`;
 const logDir = `/tmp/${dbName}`;
-const baseDb =
-  'postgres://geographic:geographic@127.0.0.1:5433';
+process.env.PGPASSWORD ||= 'geographic';
+const baseDb = 'postgres://geographic@127.0.0.1:5433';
 
 const admin = new Pool({
   connectionString: `${baseDb}/postgres`
@@ -240,7 +240,7 @@ async function main() {
 
   pass('Isolated PostgreSQL database');
 
-  const mockPort = await freePort();
+  const mockPort = Number(process.env.EMAIL_COPILOT_MOCK_PORT) || await freePort();
   const m08Port = await freePort();
   const m09Port = await freePort();
   const unavailablePort = await freePort();
