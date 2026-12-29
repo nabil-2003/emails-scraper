@@ -79,3 +79,9 @@ test('M05 resumes a paused zone plan before asking M04 to reclaim its execution'
   await ensureZoneWorker({ api, plannerUrl: 'planner', workerUrl: 'worker', planId: 'p' });
   assert.deepEqual(calls, ['/worker/status', '/plans/p', '/plans/p/resume', '/worker/start']);
 });
+
+test('provider restriction blocks only the owning coverage session', async () => {
+  const { createService } = require('../src/service');
+  const text = require('node:fs').readFileSync(require.resolve('../src/service'), 'utf8');
+  assert.match(text, /UPDATE \$\{S\}\.sessions SET status='blocked'.*WHERE coverage_id=\$2 AND status='running'/s);
+});

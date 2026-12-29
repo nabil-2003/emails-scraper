@@ -333,11 +333,18 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       if (!copilot) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.copilotId === copilotId && ['active', 'releasing'].includes(lease.state))) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.slotKey === slotKey && ['active', 'releasing'].includes(lease.state))) return null;
+      const group = copilot.completionConditions?.schedulingGroup;
+      const prior = group && enumerate(state.leases.values()).filter(lease =>
+        state.copilots.get(lease.copilotId)?.completionConditions?.schedulingGroup === group &&
+        new Date(lease.quantumExpiresAt).getTime() > at.getTime())
+        .sort((left, right) => new Date(right.quantumExpiresAt) - new Date(left.quantumExpiresAt))[0];
       const lease = {
-        leaseId, slotKey, copilotId, ownerId, state: 'active', resources: clone(resources),
+        leaseId, slotKey, copilotId, ownerId, state: 'active',
+        resources: { ...clone(resources), ...(prior?.resources?.executionStartedAt ?
+          { executionStartedAt: prior.resources.executionStartedAt } : {}) },
         leaseExpiresAt: new Date(at.getTime() + leaseMs),
-        quantumStartedAt: at,
-        quantumExpiresAt: new Date(at.getTime() + quantumMs),
+        quantumStartedAt: prior?.quantumStartedAt || at,
+        quantumExpiresAt: prior?.quantumExpiresAt || new Date(at.getTime() + quantumMs),
         acquiredAt: at, renewedAt: at, pausingStartedAt: null, releasedAt: null,
         releaseReason: null, createdAt: at, updatedAt: at
       };
@@ -363,6 +370,17 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       if (new Date(lease.leaseExpiresAt).getTime() <= at.getTime()) return null;
       lease.leaseExpiresAt = new Date(at.getTime() + leaseMs);
       lease.renewedAt = at;
+      lease.updatedAt = at;
+      return clone(lease);
+    },
+
+    async markLeaseExecutionStarted({ leaseId, quantumMs, now }) {
+      const lease = state.leases.get(leaseId);
+      if (!lease || lease.state !== 'active' || lease.resources.executionStartedAt) return null;
+      const at = nowDate(now);
+      lease.resources.executionStartedAt = at.toISOString();
+      lease.quantumStartedAt = at;
+      lease.quantumExpiresAt = new Date(at.getTime() + quantumMs);
       lease.updatedAt = at;
       return clone(lease);
     },
@@ -409,7 +427,10 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       const copilot = state.copilots.get(lease.copilotId);
       if (!copilot) return { lease: clone(lease), copilot: null, alreadyFinalized: false };
       const previous = copilot.status;
-      const activeDeltaMs = Math.max(0, at.getTime() - lease.acquiredAt.getTime());
+      const executionMs = lease.resources.executionStartedAt ?
+        new Date(lease.resources.executionStartedAt).getTime() : NaN;
+      const activeDeltaMs = Number.isFinite(executionMs) ?
+        Math.max(0, at.getTime() - Math.max(lease.acquiredAt.getTime(), executionMs)) : 0;
       const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
       Object.assign(copilot, clone(patch), {
         status: copilotStatus,

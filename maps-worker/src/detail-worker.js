@@ -231,7 +231,9 @@ function createDetailWorker({
       leaseGeneration: task.lease_generation
     });
     if (status === 'failed' || status === 'blocked') {
-      logger?.warn?.({ taskId: task.task_id, status, attempts, failureReason: result.failureReason,
+      logger?.warn?.({ taskId: task.task_id, status, attempts,
+        failureReason: status === 'failed' && result.status === 'retry_pending' ? 'attempts_exhausted' : result.failureReason,
+        underlyingReason: result.failureReason || null, identityReason: result.identity?.reason || null,
         message: result.message || null }, 'Detail enrichment reached a terminal failure');
     }
     if (status === 'website_found' || status === 'website_absent') stats.completed += 1;

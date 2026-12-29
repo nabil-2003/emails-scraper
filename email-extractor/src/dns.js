@@ -13,7 +13,7 @@ function isTempCode(code) {
   return TEMP_CODES.has(String(code || ''));
 }
 
-function withTimeout(promise, ms, label) {
+function withTimeout(promise, ms, label, signal = null) {
   let timer;
   const timeout = new Promise((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -23,7 +23,16 @@ function withTimeout(promise, ms, label) {
     }, ms);
     timer.unref?.();
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  let onAbort;
+  const aborted = signal && new Promise((_resolve, reject) => {
+    onAbort = () => reject(Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' }));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race(aborted ? [promise, timeout, aborted] : [promise, timeout]).finally(() => {
+    clearTimeout(timer);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
 }
 
 class DnsValidator {
@@ -61,7 +70,8 @@ class DnsValidator {
     return row;
   }
 
-  async store(hostname, recordType, { records, status, reason, ttlSeconds, transient, lastSuccessAt }) {
+  async store(hostname, recordType, { records, status, reason, ttlSeconds, transient, lastSuccessAt }, signal = null) {
+    if (signal?.aborted) return;
     if (!this.repository?.upsertDnsCache) return;
     const now = this.clock();
     await this.repository.upsertDnsCache({
@@ -76,9 +86,11 @@ class DnsValidator {
     });
   }
 
-  async lookupMx(domain) {
+  async lookupMx(domain, signal = null) {
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     const key = `mx:${domain}`;
     const cached = await this.cached(domain, 'mx');
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     if (cached) {
       return {
         status: cached.status,
@@ -88,12 +100,13 @@ class DnsValidator {
       };
     }
     if (this.inFlight.has(key)) {
-      const result = await this.inFlight.get(key);
+      const result = await withTimeout(this.inFlight.get(key), this.config.dnsTimeoutMs, 'shared lookup', signal);
       return { ...result, cached: false, deduped: true };
     }
     const promise = this.pool.run(async () => {
+      if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
       try {
-        const raw = await withTimeout(this.resolver.resolveMx(domain), this.config.dnsTimeoutMs, 'MX');
+        const raw = await withTimeout(this.resolver.resolveMx(domain), this.config.dnsTimeoutMs, 'MX', signal);
         const records = (Array.isArray(raw) ? raw : []).map((item) => ({
           priority: Number(item.priority ?? item.Priority ?? 0),
           exchange: String(item.exchange ?? item.Exchange ?? '').toLowerCase().replace(/\.$/, '')
@@ -119,6 +132,7 @@ class DnsValidator {
         });
         return { status: 'ok', reason: 'mx_present', records };
       } catch (error) {
+        if (signal?.aborted) throw error;
         const code = String(error?.code || '');
         if (['ENOTFOUND', 'NXDOMAIN'].includes(code)) {
           await this.store(domain, 'mx', {
@@ -149,16 +163,15 @@ class DnsValidator {
       }
     });
     this.inFlight.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      this.inFlight.delete(key);
-    }
+    void promise.finally(() => { if (this.inFlight.get(key) === promise) this.inFlight.delete(key); }).catch(() => {});
+    return withTimeout(promise, this.config.dnsTimeoutMs * 3, 'queued lookup', signal);
   }
 
-  async lookupAddr(domain) {
+  async lookupAddr(domain, signal = null) {
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     const key = `addr:${domain}`;
     const cached = await this.cached(domain, 'addr');
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     if (cached) {
       return {
         status: cached.status,
@@ -168,21 +181,24 @@ class DnsValidator {
       };
     }
     if (this.inFlight.has(key)) {
-      const result = await this.inFlight.get(key);
+      const result = await withTimeout(this.inFlight.get(key), this.config.dnsTimeoutMs, 'shared lookup', signal);
       return { ...result, cached: false, deduped: true };
     }
     const promise = this.pool.run(async () => {
+      if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
       const settle = async (fn) => {
         try {
-          return { ok: true, values: await withTimeout(fn(domain), this.config.dnsTimeoutMs, 'address') };
+          return { ok: true, values: await withTimeout(fn(domain), this.config.dnsTimeoutMs, 'address', signal) };
         } catch (error) {
           return { ok: false, code: String(error?.code || '') };
         }
       };
+      if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
       const [v4, v6] = await Promise.all([
         settle(this.resolver.resolve4),
         settle(this.resolver.resolve6)
       ]);
+      if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
       const records = [];
       if (v4.ok) for (const address of v4.values || []) records.push({ address, family: 4 });
       if (v6.ok) for (const address of v6.values || []) records.push({ address, family: 6 });
@@ -234,14 +250,12 @@ class DnsValidator {
       return { status: 'error', reason: codes.join(',') || 'dns_error', records: [] };
     });
     this.inFlight.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      this.inFlight.delete(key);
-    }
+    void promise.finally(() => { if (this.inFlight.get(key) === promise) this.inFlight.delete(key); }).catch(() => {});
+    return withTimeout(promise, this.config.dnsTimeoutMs * 3, 'queued lookup', signal);
   }
 
-  async validateEmail(rawEmail) {
+  async validateEmail(rawEmail, { signal = null } = {}) {
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     const started = this.clock();
     const parsed = normalizeEmail(rawEmail);
     if (!parsed.valid) {
@@ -280,7 +294,8 @@ class DnsValidator {
       };
     }
     const domain = parsed.domain;
-    const mx = await this.lookupMx(domain);
+    const mx = await this.lookupMx(domain, signal);
+    if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
     const base = {
       syntaxValid: true,
       domain,
@@ -343,7 +358,8 @@ class DnsValidator {
         mailRoute: 'mx'
       };
     } else {
-      const addr = await this.lookupAddr(domain);
+      const addr = await this.lookupAddr(domain, signal);
+      if (signal?.aborted) throw Object.assign(new Error('DNS validation paused'), { code: 'ECANCELLED' });
       base.aRecords = addr.records || [];
       base.cacheHit = Boolean(base.cacheHit && addr.cached);
       base.details.dnsCacheHit = Boolean(mx.cached && addr.cached);

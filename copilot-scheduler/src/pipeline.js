@@ -2182,6 +2182,17 @@ function createPipeline({
       detailPlanIds = [...new Set(Object.values(detailCoverage.city_data?.plans ||
         detailCoverage.cityData?.plans || {}).filter(Boolean))];
     }
+    if (leaseId && !enrichmentOnly && repository.markLeaseExecutionStarted) {
+      const worker = await clients.mapsWorker.status();
+      if (worker.active && worker.currentExecutionId && detailPlanIds.includes(worker.planId)) {
+        const startedLease = await repository.markLeaseExecutionStarted({ leaseId,
+          quantumMs: config.quantumMs, now });
+        if (startedLease) logger?.info?.({ copilotId, leaseId, planId: worker.planId,
+          executionId: worker.currentExecutionId, quantumStartedAt: startedLease.quantumStartedAt,
+          quantumExpiresAt: startedLease.quantumExpiresAt },
+        'Maps execution started; parent discovery quantum began');
+      }
+    }
     const detailMetrics = [];
     for (const detailPlanId of detailPlanIds) {
       detailMetrics.push(await clients.mapsWorker.detailMetrics(detailPlanId));

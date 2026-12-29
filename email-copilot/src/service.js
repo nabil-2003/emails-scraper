@@ -337,7 +337,14 @@ function createService({
       const children = await repository.listChildren(parent.externalId);
       for (const child of children) {
         try {
-          await syncChildLeads(child, parent, now);
+          const progress = await syncChildLeads(child, parent, now);
+          logger?.debug?.({ externalId: parent.externalId, childId: child.childId,
+            m08CopilotId: child.m08CopilotId, remotePaused: child.remotePaused,
+            ...progress }, 'EmailCopilot lead scan checkpoint');
+          if (progress.scanned || progress.inserted) logger?.info?.({
+            externalId: parent.externalId, childId: child.childId,
+            m08CopilotId: child.m08CopilotId, ...progress
+          }, 'EmailCopilot lead membership synchronized');
         } catch (error) {
           await anomaly({
             externalId: parent.externalId,
@@ -368,7 +375,12 @@ function createService({
         const pending = await repository.listPendingCandidates(parent.externalId, batchSize);
         if (!pending.length) break;
         const oldest = new Date(pending[0].createdAt).getTime();
-        if (pending.length < batchSize && !finished && now.getTime() - oldest < 60000) break;
+        if (pending.length < batchSize && !finished && now.getTime() - oldest < 60000) {
+          logger?.debug?.({ externalId: parent.externalId, pending: pending.length,
+            oldestCandidateAt: pending[0].createdAt, batchSize },
+          'EmailCopilot partial lead batch is waiting for its delivery window');
+          break;
+        }
         await repository.createBatch({ externalId: parent.externalId, candidates: pending, now });
         if (pending.length < batchSize) break;
       }
@@ -393,6 +405,9 @@ function createService({
             duplicates: result.duplicates,
             candidateStatus: 'acknowledged'
           }, now);
+          logger?.info?.({ externalId: batch.externalId, batchId: batch.batchId,
+            submitted: leads.length, imported: result.imported, duplicates: result.duplicates },
+          'EmailCopilot lead batch acknowledged');
         } else {
           await repository.saveBatchResult(batch.batchId, {
             countAttempt: true,

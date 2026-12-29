@@ -302,6 +302,22 @@ function createScheduler({
       const holderGroup = groupById.get(lease.copilotId);
       const waiter = eligible.find((entry) => groupById.get(entry.copilotId) !== holderGroup);
       if (waiter) {
+        const [stages, businesses, leadMembers] = await Promise.all([
+          repository.getStages(lease.copilotId),
+          repository.countBusinessMembers(lease.copilotId),
+          repository.countLeadMembers(lease.copilotId)
+        ]);
+        const stageState = Object.fromEntries(stages.map(stage => [stage.stage, {
+          status: stage.status, externalId: stage.externalId || null,
+          metrics: stage.metrics || {}, lastError: stage.lastError || null
+        }]));
+        const executionStartedAt = lease.resources?.executionStartedAt || null;
+        logger?.info?.({ copilotId: lease.copilotId, leaseId: lease.leaseId,
+          holderSchedulingGroup: holderGroup, waitingCopilotId: waiter.copilotId,
+          quantumStartedAt: lease.quantumStartedAt, quantumExpiresAt: lease.quantumExpiresAt,
+          leaseAcquiredAt: lease.acquiredAt, executionStartedAt,
+          businesses, leadMembers, stages: stageState },
+        'Parent quantum expired; recording discovery and extraction progress before cooperative release');
         const marked = await repository.markLeaseReleasing({
           leaseId: lease.leaseId,
           reason: 'round_robin_quantum_expired',
@@ -310,7 +326,8 @@ function createScheduler({
             quantumExpiresAt: lease.quantumExpiresAt,
             waitingCopilotId: waiter.copilotId,
             waitingSchedulingGroup: groupById.get(waiter.copilotId),
-            holderSchedulingGroup: holderGroup
+            holderSchedulingGroup: holderGroup,
+            executionStartedAt, businesses, leadMembers, stages: stageState
           },
           now: nowDate
         });

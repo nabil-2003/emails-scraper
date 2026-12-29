@@ -182,9 +182,9 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
     }
     if(execution.status==='blocked') {
       await pool.query(`UPDATE ${S}.sessions SET status='blocked',error=$1,updated_at=now()
-        WHERE status='running'`,
+        WHERE coverage_id=$2 AND status='running'`,
         [JSON.stringify({message:'Provider restriction',restriction:execution.provider_restriction,
-          sourceCoverageId:session.coverage_id})]);
+          sourceCoverageId:session.coverage_id}),session.coverage_id]);
       return;
     }
     if(!['complete','partial'].includes(execution.status)) {

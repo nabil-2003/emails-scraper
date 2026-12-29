@@ -796,6 +796,20 @@ class CopilotSchedulerRepository {
         [slotKey]
       );
       if (existingSlot.rowCount) return null;
+      const group = copilot.completion_conditions?.schedulingGroup;
+      const prior = group ? await client.query(
+        `SELECT l.quantum_started_at, l.quantum_expires_at, l.resources
+         FROM ${SCHEMA}.scheduling_leases l
+         JOIN ${SCHEMA}.copilots c ON c.copilot_id = l.copilot_id
+         WHERE c.completion_conditions->>'schedulingGroup' = $1
+           AND l.quantum_expires_at > $2
+         ORDER BY l.quantum_expires_at DESC LIMIT 1`, [group, now]) : null;
+      const inherited = prior?.rows[0];
+      const quantumStart = inherited?.quantum_started_at || now;
+      const quantumEnd = inherited?.quantum_expires_at || new Date(new Date(now).getTime() + quantumMs);
+      const leaseResources = { ...resources };
+      const inheritedExecutionStart = json(inherited?.resources, {}).executionStartedAt;
+      if (inheritedExecutionStart) leaseResources.executionStartedAt = inheritedExecutionStart;
       const leaseResult = await client.query(
         `INSERT INTO ${SCHEMA}.scheduling_leases
            (lease_id, slot_key, copilot_id, owner_id, state, resources,
@@ -803,11 +817,11 @@ class CopilotSchedulerRepository {
             acquired_at, renewed_at, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'active', $5::jsonb,
                  $6::timestamptz + ($7 * INTERVAL '1 millisecond'),
-                 $6, $6::timestamptz + ($8 * INTERVAL '1 millisecond'),
+                 $8, $9,
                  $6, $6, $6, $6)
          RETURNING *`,
-        [leaseId, slotKey, copilotId, ownerId, JSON.stringify(resources || {}),
-          now, leaseMs, quantumMs]
+        [leaseId, slotKey, copilotId, ownerId, JSON.stringify(leaseResources),
+          now, leaseMs, quantumStart, quantumEnd]
       );
       await this._removeQueue(client, copilotId);
       const updated = await this._updateCopilotRow(client, copilotId, {
@@ -848,6 +862,21 @@ class CopilotSchedulerRepository {
          AND lease_expires_at > $3
        RETURNING *`,
       [leaseId, ownerId, now, leaseMs]
+    );
+    return leaseToJson(result.rows[0]);
+  }
+
+  async markLeaseExecutionStarted({ leaseId, quantumMs, now }) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.scheduling_leases SET
+         resources = jsonb_set(resources, '{executionStartedAt}', to_jsonb($2::timestamptz)),
+         quantum_started_at = $2,
+         quantum_expires_at = $2::timestamptz + ($3 * INTERVAL '1 millisecond'),
+         updated_at = $2
+       WHERE lease_id = $1 AND state = 'active'
+         AND NOT (resources ? 'executionStartedAt')
+       RETURNING *`,
+      [leaseId, now, quantumMs]
     );
     return leaseToJson(result.rows[0]);
   }
@@ -953,9 +982,11 @@ class CopilotSchedulerRepository {
       const current = await this._getCopilotForUpdate(client, lease.copilot_id);
       const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
       const acquiredMs = new Date(lease.acquired_at).getTime();
+      const executionStartedAt = json(lease.resources, {}).executionStartedAt;
+      const executionMs = executionStartedAt ? new Date(executionStartedAt).getTime() : NaN;
       const finalizedMs = new Date(now).getTime();
-      const activeDeltaMs = Number.isFinite(acquiredMs) && Number.isFinite(finalizedMs)
-        ? Math.max(0, finalizedMs - acquiredMs)
+      const activeDeltaMs = Number.isFinite(acquiredMs) && Number.isFinite(executionMs) && Number.isFinite(finalizedMs)
+        ? Math.max(0, finalizedMs - Math.max(acquiredMs, executionMs))
         : 0;
       const copilotPatch = {
         ...patch,

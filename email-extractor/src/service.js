@@ -1423,7 +1423,7 @@ class ExtractionService {
         let validationSaved = false;
         try {
           control.activeValidations += 1;
-          const result = await this.dnsValidator.validateEmail(email.normalized_email);
+          const result = await this.dnsValidator.validateEmail(email.normalized_email, { signal: control.abort.signal });
           if (control.paused || control.abort.signal.aborted || this.stopping) {
             aborted = true;
             return;
@@ -1437,6 +1437,10 @@ class ExtractionService {
           await this.recomputeJobQuality(jobId, [email.email_id]);
           validated += 1;
         } catch (error) {
+          if (control.paused || control.abort.signal.aborted || this.stopping) {
+            aborted = true;
+            return;
+          }
           if (validationSaved) throw error;
           this.logger?.warn?.({ jobId, emailId: email.email_id, err: error }, 'Email validation failed');
           await this.repository.recordAnomaly(jobId, 'validation_error', {

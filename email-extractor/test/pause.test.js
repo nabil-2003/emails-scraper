@@ -60,3 +60,42 @@ test('pause aborts an in-flight HTTP extraction and releases the page with its l
   assert.equal(service.httpPool.snapshot().active, 0);
   assert.deepEqual(releases, [{ id: 'page', patch: { decrementAttempt: true, workerId: 'worker', leaseGeneration: 7 } }]);
 });
+
+test('DNS rejection after pause preserves pending validation without recording a failure', async () => {
+  const entered = gate(), failed = gate();
+  const writes = [];
+  const control = { paused: false, abort: new AbortController() };
+  const service = Object.create(ExtractionService.prototype);
+  Object.assign(service, { stopping: false, config: { dnsConcurrency: 1 },
+    repository: { getPendingEmailsForJob: async () => [{ email_id: 'email', normalized_email: 'info@example.test' }],
+      recordAnomaly: async () => writes.push('anomaly'), updateEmailValidation: async () => writes.push('validation') },
+    dnsValidator: { validateEmail: async () => { entered.resolve(); await failed.promise; throw new Error('DNS timed out'); } }
+  });
+  const work = service.validateJobEmails('job', control);
+  await entered.promise;
+  control.paused = true;
+  control.abort.abort();
+  failed.resolve();
+  assert.deepEqual(await work, { validated: 0, aborted: true });
+  assert.deepEqual(writes, []);
+  assert.equal(control.activeValidations, 0);
+});
+
+test('paused DNS validation releases the caller while a shared resolver finishes later', async () => {
+  const { DnsValidator } = require('../src/dns');
+  const entered = gate(), finish = gate();
+  let cacheWrites = 0;
+  const validator = new DnsValidator({ config: { dnsTimeoutMs: 1000, dnsConcurrency: 1,
+    dnsMinConcurrency: 1, adaptiveConcurrency: false, adaptiveIntervalMs: 5000,
+    dnsCacheTtlSeconds: 100, dnsNegativeTtlSeconds: 10, dnsTempTtlSeconds: 1 },
+    resolver: { resolveMx: async () => { entered.resolve(); await finish.promise; return [{ priority: 10, exchange: 'mail.example.test' }]; } },
+    repository: { upsertDnsCache: async () => { cacheWrites++; } } });
+  const abort = new AbortController();
+  const validation = validator.validateEmail('info@company.ma', { signal: abort.signal });
+  await entered.promise;
+  abort.abort();
+  await assert.rejects(validation, { code: 'ECANCELLED' });
+  finish.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cacheWrites, 0);
+});
