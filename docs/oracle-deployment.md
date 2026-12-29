@@ -10,18 +10,20 @@ They do not deploy. A manual run on `main` always runs the SSH preflight. Select
 the `deploy` input only when the production update is intended.
 
 The preflight requires a clean tracked working tree, the expected Git remote,
-the existing private `.env`, valid Compose configuration, responsive PostgreSQL
-and RabbitMQ containers, and at least 5 GiB free disk space. Deployment repeats
-these checks, fetches the exact `main` commit that passed CI, and fast-forwards
-the existing checkout. It writes and verifies a PostgreSQL backup under
+the existing private `.env`, valid Compose configuration, both persistent data
+volumes, and at least 5 GiB free disk space. PostgreSQL and RabbitMQ may be
+stopped at this point. Deployment repeats these checks, fetches the exact
+`main` commit that passed CI, and fast-forwards the existing checkout. It starts
+PostgreSQL and RabbitMQ on their preserved volumes, then writes and verifies a
+PostgreSQL backup under
 `/home/opc/backups/emails-scraper` before building and recreating application
-containers. It does not recreate PostgreSQL or RabbitMQ. All application
-`/health` endpoints must respond before the job succeeds. Application startup
-may apply the repository's existing database migrations.
+containers. It never removes persistent volumes. All application `/health`
+endpoints and the read-only infrastructure validation must pass before the job
+succeeds. Application startup may apply the repository's existing database
+migrations.
 
-The VM currently has an uncommitted edit to `scripts/validate-e2e.sh`. Preflight
-will stop until that edit is reviewed and preserved or otherwise resolved on the
-VM. Do not discard it merely to make deployment pass.
+The VM's earlier uncommitted edit to `scripts/validate-e2e.sh` must be preserved
+before cleaning and synchronizing the checkout. The workflow will not discard it.
 
 After the workflow is available on `main`, run preflight with:
 

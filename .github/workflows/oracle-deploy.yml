@@ -60,10 +60,9 @@ jobs:
           test -f .env && test "$(stat -c %a .env)" = 600
           test -d /var/lib/docker
           docker compose config --quiet
-          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery >/dev/null
-          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null
+          docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
           test "$(df -Pk . | awk 'NR == 2 { print $4 }')" -ge 5242880
-          echo 'Preflight passed: clean checkout, private remote .env, healthy data services, and disk space.'
+          echo 'Preflight passed: clean checkout, private remote .env, preserved data volumes, and disk space.'
           REMOTE
 
   deploy:
@@ -100,14 +99,17 @@ jobs:
           }
           test -f .env && test "$(stat -c %a .env)" = 600
           docker compose config --quiet
-          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery >/dev/null
-          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null
+          docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
           test "$(df -Pk . | awk 'NR == 2 { print $4 }')" -ge 5242880
 
           git fetch origin main
           test "$(git rev-parse origin/main)" = "$DEPLOY_SHA"
           git merge --ff-only origin/main
           docker compose config --quiet
+
+          docker compose up -d --wait --wait-timeout 120 postgres rabbitmq
+          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery >/dev/null
+          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null
 
           umask 077
           backup_dir=/home/opc/backups/emails-scraper
@@ -134,5 +136,6 @@ jobs:
             done
             test "$healthy" = true || { echo "Health check failed on port $port" >&2; exit 1; }
           done
-          echo "Application deployment healthy at $DEPLOY_SHA; database and RabbitMQ containers were not recreated."
+          bash scripts/validate-infrastructure.sh
+          echo "Application deployment healthy at $DEPLOY_SHA; database and RabbitMQ volumes were preserved."
           REMOTE
