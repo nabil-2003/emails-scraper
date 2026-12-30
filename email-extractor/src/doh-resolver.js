@@ -330,6 +330,10 @@ class DohResolver {
     this.systemLookup = systemLookup;
     this.providers = resolveProviders(this.config);
     this.cache = new Map();
+    // This is only a short-lived lookup accelerator. The durable validation
+    // cache lives in PostgreSQL, so old entries can be evicted safely.
+    this.maxCacheEntries = Math.max(256, 64 * (
+      (Number(config.httpConcurrency) || 1) + (Number(config.dnsConcurrency) || 1)));
     this.cacheAccesses = 0;
     this.inFlight = new Map();
     this.dispatchers = new Map();
@@ -347,16 +351,13 @@ class DohResolver {
   }
 
   async query(hostname, type) {
-    if (++this.cacheAccesses % 256 === 0) {
-      const now = this.clock();
-      for (const [key, entry] of this.cache) {
-        if (entry.expires <= now) this.cache.delete(key);
-      }
-    }
+    if (++this.cacheAccesses % 256 === 0) this.prune();
     const host = normalizeHost(hostname);
     const key = `${type}:${host}`;
     const cached = this.cache.get(key);
     if (cached && cached.expires > this.clock()) {
+      this.cache.delete(key);
+      this.cache.set(key, cached);
       this.metrics.cacheHits++;
       if (cached.error) throw dnsError(cached.error);
       return cached.records;
@@ -368,6 +369,13 @@ class DohResolver {
     const pending = this._query(host, type).finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, pending);
     return pending;
+  }
+
+  prune() {
+    const now = this.clock();
+    for (const [key, entry] of this.cache) {
+      if (entry.expires <= now) this.cache.delete(key);
+    }
   }
 
   async _query(host, type) {
@@ -503,17 +511,25 @@ class DohResolver {
     return dns.promises.lookup(host, options);
   }
 
+  cacheEntry(key, value) {
+    this.cache.delete(key);
+    this.cache.set(key, value);
+    while (this.cache.size > this.maxCacheEntries) {
+      this.cache.delete(this.cache.keys().next().value);
+    }
+  }
+
   store(host, type, records, ttl) {
     const ttlSeconds = Math.max(0, Math.min(this.config.dnsCacheTtlSeconds, Number.isFinite(ttl) ? ttl : 0));
     Object.defineProperty(records, 'ttlSeconds', { value: ttlSeconds });
-    this.cache.set(`${type}:${host}`, { records, expires: this.clock() + ttlSeconds * 1000 });
+    this.cacheEntry(`${type}:${host}`, { records, expires: this.clock() + ttlSeconds * 1000 });
     return records;
   }
 
   negative(host, type, code, body, countSuccess = false) {
     const soaTtl = (body?.Authority || []).find((item) => item.type === 6)?.TTL;
     const ttl = Math.min(this.config.dnsNegativeTtlSeconds, Number(soaTtl) || this.config.dnsNegativeTtlSeconds);
-    this.cache.set(`${type}:${host}`, { error: code, expires: this.clock() + Math.max(0, ttl) * 1000 });
+    this.cacheEntry(`${type}:${host}`, { error: code, expires: this.clock() + Math.max(0, ttl) * 1000 });
     if (countSuccess) this.metrics.successes++;
     throw dnsError(code);
   }
@@ -547,6 +563,8 @@ class DohResolver {
   async close() {
     await Promise.all([...this.dispatchers.values()].map((agent) => agent.close?.().catch?.(() => {})));
     this.dispatchers.clear();
+    this.cache.clear();
+    this.inFlight.clear();
   }
 }
 

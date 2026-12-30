@@ -251,34 +251,43 @@ class EmailExtractorRepository {
          VALUES ($1, $2, 'backfill', $3::jsonb, 100) RETURNING *`,
         [retryJobId, idempotencyKey, pgJson({ dnsRetrySourceJobId: sourceJobId, refresh: true })]
       );
-      const failed = await client.query(
-        `SELECT * FROM ${SCHEMA}.website_tasks
-         WHERE job_id = $1 AND status = 'failed' AND failure_reason = 'dns_error'
-         ORDER BY normalized_url`, [sourceJobId]
-      );
-      for (const original of failed.rows) {
-        const taskId = randomUUID();
-        await client.query(
-          `INSERT INTO ${SCHEMA}.website_tasks
-           (task_id, job_id, website_id, normalized_url, hostname, registered_domain, is_social,
-            businesses, status, max_attempts, pages_discovered)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'pending',$9,1)`,
-          [taskId, retryJobId, original.website_id, original.normalized_url, original.hostname,
-            original.registered_domain, original.is_social, pgJson(original.businesses || []), maxAttempts]
+      let websiteCount = 0;
+      let cursor = null;
+      for (;;) {
+        const failed = await client.query(
+          `SELECT * FROM ${SCHEMA}.website_tasks
+           WHERE job_id = $1 AND status = 'failed' AND failure_reason = 'dns_error'
+             AND ($2::uuid IS NULL OR task_id > $2)
+           ORDER BY task_id LIMIT 250`, [sourceJobId, cursor]
         );
-        await client.query(
-          `INSERT INTO ${SCHEMA}.page_tasks
-           (page_task_id, job_id, website_task_id, website_id, url, normalized_url, depth,
-            priority, page_kind, discovery_reason, status, max_attempts)
-           VALUES ($1,$2,$3,$4,$5,$6,0,1000,'homepage','dns_retry','pending',$7)`,
-          [randomUUID(), retryJobId, taskId, original.website_id, original.normalized_url,
-            original.normalized_url, maxAttempts]
-        );
+        if (!failed.rows.length) break;
+        for (const original of failed.rows) {
+          const taskId = randomUUID();
+          await client.query(
+            `INSERT INTO ${SCHEMA}.website_tasks
+             (task_id, job_id, website_id, normalized_url, hostname, registered_domain, is_social,
+              businesses, status, max_attempts, pages_discovered)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'pending',$9,1)`,
+            [taskId, retryJobId, original.website_id, original.normalized_url, original.hostname,
+              original.registered_domain, original.is_social, pgJson(original.businesses || []), maxAttempts]
+          );
+          await client.query(
+            `INSERT INTO ${SCHEMA}.page_tasks
+             (page_task_id, job_id, website_task_id, website_id, url, normalized_url, depth,
+              priority, page_kind, discovery_reason, status, max_attempts)
+             VALUES ($1,$2,$3,$4,$5,$6,0,1000,'homepage','dns_retry','pending',$7)`,
+            [randomUUID(), retryJobId, taskId, original.website_id, original.normalized_url,
+              original.normalized_url, maxAttempts]
+          );
+        }
+        websiteCount += failed.rows.length;
+        cursor = failed.rows[failed.rows.length - 1].task_id;
+        if (failed.rows.length < 250) break;
       }
       await client.query(`UPDATE ${SCHEMA}.jobs SET metrics = $2::jsonb WHERE job_id = $1`,
-        [retryJobId, pgJson({ websitesTotal: failed.rowCount, pagesDiscovered: failed.rowCount })]);
+        [retryJobId, pgJson({ websitesTotal: websiteCount, pagesDiscovered: websiteCount })]);
       await client.query('COMMIT');
-      return { job: result.rows[0], created: true, websiteCount: failed.rowCount };
+      return { job: result.rows[0], created: true, websiteCount };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
@@ -309,41 +318,52 @@ class EmailExtractorRepository {
         }
         throw new Error('Could not create extraction job');
       }
-      const websites = await this.selectEligibleWebsites(client, { mode, filters: filters || {} });
       let pages = 0;
-      for (const website of websites.rows) {
-        const taskId = randomUUID();
-        const normalized = normalizePageUrl(website.normalized_url) || {
-          url: website.normalized_url,
-          path: website.path || '/'
-        };
-        const task = await client.query(
-          `INSERT INTO ${SCHEMA}.website_tasks
-            (task_id, job_id, website_id, normalized_url, hostname, registered_domain, is_social,
-             businesses, status, max_attempts, pages_discovered)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'pending', $9, 1)
-           RETURNING task_id`,
-          [
-            taskId, jobId, website.website_id, normalized.url || website.normalized_url,
-            website.hostname, website.registered_domain, website.is_social,
-            pgJson(website.businesses || []), maxAttempts
-          ]
-        );
-        await client.query(
-          `INSERT INTO ${SCHEMA}.page_tasks
-            (page_task_id, job_id, website_task_id, website_id, url, normalized_url, parent_url,
-             depth, priority, page_kind, discovery_reason, status, max_attempts)
-           VALUES ($1, $2, $3, $4, $5, $6, NULL, 0, 1000, 'homepage', 'website_record', 'pending', $7)
-           ON CONFLICT (job_id, website_id, normalized_url) DO NOTHING`,
-          [
-            randomUUID(), jobId, task.rows[0].task_id, website.website_id,
-            normalized.url || website.normalized_url, normalized.url || website.normalized_url, maxAttempts
-          ]
-        );
-        pages += 1;
+      let websiteCount = 0;
+      let cursor = null;
+      for (;;) {
+        const websites = await this.selectEligibleWebsites(client, {
+          mode, filters: filters || {}, cursor, limit: 250
+        });
+        if (!websites.rows.length) break;
+        for (const website of websites.rows) {
+          const taskId = randomUUID();
+          const normalized = normalizePageUrl(website.normalized_url) || {
+            url: website.normalized_url,
+            path: website.path || '/'
+          };
+          const task = await client.query(
+            `INSERT INTO ${SCHEMA}.website_tasks
+              (task_id, job_id, website_id, normalized_url, hostname, registered_domain, is_social,
+               businesses, status, max_attempts, pages_discovered)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'pending', $9, 1)
+             RETURNING task_id`,
+            [
+              taskId, jobId, website.website_id, normalized.url || website.normalized_url,
+              website.hostname, website.registered_domain, website.is_social,
+              pgJson(website.businesses || []), maxAttempts
+            ]
+          );
+          await client.query(
+            `INSERT INTO ${SCHEMA}.page_tasks
+              (page_task_id, job_id, website_task_id, website_id, url, normalized_url, parent_url,
+               depth, priority, page_kind, discovery_reason, status, max_attempts)
+             VALUES ($1, $2, $3, $4, $5, $6, NULL, 0, 1000, 'homepage', 'website_record', 'pending', $7)
+             ON CONFLICT (job_id, website_id, normalized_url) DO NOTHING`,
+            [
+              randomUUID(), jobId, task.rows[0].task_id, website.website_id,
+              normalized.url || website.normalized_url, normalized.url || website.normalized_url, maxAttempts
+            ]
+          );
+          pages += 1;
+        }
+        websiteCount += websites.rows.length;
+        const last = websites.rows[websites.rows.length - 1];
+        cursor = { isSocial: last.is_social, url: last.normalized_url, id: last.website_id };
+        if (websites.rows.length < 250) break;
       }
       const initialMetrics = {
-        websitesTotal: websites.rows.length,
+        websitesTotal: websiteCount,
         pagesDiscovered: pages,
         websitesProcessed: 0,
         pagesCrawled: 0,
@@ -361,7 +381,7 @@ class EmailExtractorRepository {
         [jobId, pgJson(initialMetrics)]
       );
       await client.query('COMMIT');
-      return { job: updated.rows[0], created: true, websiteCount: websites.rows.length };
+      return { job: updated.rows[0], created: true, websiteCount };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => {});
       throw error;
@@ -370,7 +390,7 @@ class EmailExtractorRepository {
     }
   }
 
-  async selectEligibleWebsites(client, { mode, filters }) {
+  async selectEligibleWebsites(client, { mode, filters, cursor = null, limit = null }) {
     const params = [];
     const add = (value) => {
       params.push(value);
@@ -434,8 +454,11 @@ class EmailExtractorRepository {
         WHERE bw2.website_id = w.website_id AND ${existsSql}
       )
       ${whereSql ? `AND ${whereSql.replace(/^WHERE /, '')}` : ''}
+      ${cursor ? `AND (w.is_social, w.normalized_url, w.website_id) >
+        (${add(cursor.isSocial)}::boolean, ${add(cursor.url)}::text, ${add(cursor.id)}::uuid)` : ''}
       GROUP BY w.website_id
-      ORDER BY w.is_social ASC, w.normalized_url ASC`;
+      ORDER BY w.is_social ASC, w.normalized_url ASC, w.website_id ASC
+      ${limit === null ? '' : `LIMIT ${add(limit)}`}`;
     return client.query(sql, params);
   }
 
@@ -562,9 +585,11 @@ class EmailExtractorRepository {
     return result.rows[0] || null;
   }
 
-  async recoverJobs({ force = false } = {}) {
+  async recoverJobs({ force = false, limit = 100 } = {}) {
     const running = await this.pool.query(
-      `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running') ORDER BY created_at`
+      `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')
+       ORDER BY updated_at ASC, job_id ASC LIMIT $1`,
+      [limit]
     );
     const leaseCondition = force ? 'TRUE' : '(lease_expires_at IS NULL OR lease_expires_at < NOW())';
     const activeJobs = `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')`;
@@ -581,6 +606,30 @@ class EmailExtractorRepository {
        WHERE status = 'running' AND job_id IN (${activeJobs}) AND ${leaseCondition}`
     );
     return running.rows.map((row) => row.job_id);
+  }
+
+  async listRunnableJobIds(limit, excludeJobIds = []) {
+    const result = await this.pool.query(
+      `SELECT j.job_id FROM ${SCHEMA}.jobs j
+       WHERE j.status IN ('queued', 'running')
+         AND j.job_id <> ALL($2::uuid[])
+         AND (
+           EXISTS (SELECT 1 FROM ${SCHEMA}.website_tasks wt
+                   WHERE wt.job_id = j.job_id AND wt.status IN ('pending', 'deferred')
+                     AND wt.next_attempt_at <= NOW())
+           OR EXISTS (SELECT 1 FROM ${SCHEMA}.email_observations o
+                      JOIN ${SCHEMA}.emails e ON e.email_id = o.email_id
+                      WHERE o.job_id = j.job_id
+                        AND (e.validation_status = 'pending' OR
+                          (e.validation_status = 'temporary_failure' AND
+                           (e.next_validation_at IS NULL OR e.next_validation_at <= NOW()))))
+           OR NOT EXISTS (SELECT 1 FROM ${SCHEMA}.website_tasks wt
+                          WHERE wt.job_id = j.job_id AND wt.status IN ('pending', 'deferred', 'running'))
+         )
+       ORDER BY j.updated_at ASC, j.job_id ASC LIMIT $1`,
+      [limit, excludeJobIds]
+    );
+    return result.rows.map((row) => row.job_id);
   }
 
   async claimWebsiteTasks(jobId, limit, workerId, leaseSeconds) {
@@ -624,12 +673,14 @@ class EmailExtractorRepository {
     return result.rows[0].count;
   }
 
-  async listOpenPageTasks(websiteTaskId) {
+  async listOpenPageTasks(websiteTaskId, { afterId = null, limit = 250 } = {}) {
     const result = await this.pool.query(
       `SELECT page_task_id, normalized_url, page_kind, status
        FROM ${SCHEMA}.page_tasks
-       WHERE website_task_id = $1 AND status IN ('pending', 'deferred')`,
-      [websiteTaskId]
+       WHERE website_task_id = $1 AND status IN ('pending', 'deferred')
+         AND ($2::uuid IS NULL OR page_task_id > $2)
+       ORDER BY page_task_id LIMIT $3`,
+      [websiteTaskId, afterId, limit]
     );
     return result.rows;
   }
@@ -934,11 +985,22 @@ class EmailExtractorRepository {
   }
 
   async reclaimExpiredRunningTasks() {
-    const jobs = await this.pool.query(
-      `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')`
+    const activeJobs = `SELECT job_id FROM ${SCHEMA}.jobs WHERE status IN ('queued', 'running')`;
+    const pages = await this.pool.query(
+      `UPDATE ${SCHEMA}.page_tasks
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
+       WHERE status = 'running' AND job_id IN (${activeJobs})
+         AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`
     );
-    for (const row of jobs.rows) await this.reclaimExpiredTasks(row.job_id);
-    return jobs.rows.length;
+    const websites = await this.pool.query(
+      `UPDATE ${SCHEMA}.website_tasks
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL,
+           lease_generation = lease_generation + 1, updated_at = NOW()
+       WHERE status = 'running' AND job_id IN (${activeJobs})
+         AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`
+    );
+    return pages.rowCount + websites.rowCount;
   }
 
   async getNextPageTaskDueAt(websiteTaskId) {

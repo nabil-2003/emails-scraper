@@ -44,8 +44,14 @@ async function replenishWebsites({ capacity, claim, process, shouldStop, idle, o
       }
       if (failure) throw failure;
       if (active.size) {
-        await Promise.race(active.size < capacity
-          ? [...active, new Promise(resolve => setTimeout(resolve, 200))] : active);
+        if (active.size < capacity) {
+          let timer;
+          try {
+            await Promise.race([...active, new Promise(resolve => { timer = setTimeout(resolve, 200); })]);
+          } finally { clearTimeout(timer); }
+        } else {
+          await Promise.race(active);
+        }
       } else if (!await idle()) {
         return;
       }

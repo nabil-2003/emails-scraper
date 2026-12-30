@@ -9,7 +9,7 @@ const { HttpFetcher } = require('./fetcher');
 const { BrowserManager } = require('./browser');
 const { DnsValidator } = require('./dns');
 const { DohResolver } = require('./doh-resolver');
-const { AdaptiveSemaphore, Semaphore, DomainScheduler } = require('./concurrency');
+const { AdaptiveSemaphore, Semaphore, DomainScheduler, defaultLoadProvider } = require('./concurrency');
 const { extractPage, needsBrowserFallback } = require('./extract');
 const { classifyPage } = require('./discovery');
 const {
@@ -30,19 +30,20 @@ const TERMINAL_PAGE_STATUSES = new Set(['completed', 'failed', 'skipped']);
 function sleep(ms, signal = null) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+    let timer;
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
     timer.unref?.();
     if (signal) {
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
       if (signal.aborted) {
-        clearTimeout(timer);
-        resolve();
+        finish();
         return;
       }
-      signal.addEventListener('abort', onAbort, { once: true });
+      signal.addEventListener('abort', finish, { once: true });
     }
   });
 }
@@ -69,7 +70,8 @@ class ExtractionService {
     dnsValidator = null,
     logger = null,
     clock = () => Date.now(),
-    maxConcurrentJobs = 1
+    maxConcurrentJobs = null,
+    loadProvider = defaultLoadProvider
   }) {
     this.repository = repository;
     this.config = config;
@@ -101,6 +103,11 @@ class ExtractionService {
     this.websiteSlots = new FairWebsiteSlots(this.websiteConcurrency);
     this.jobLoops = new Map();
     this.jobControls = new Map();
+    this.maxConcurrentJobs = Math.max(1, maxConcurrentJobs || Math.min(
+      config.httpConcurrency, config.dnsConcurrency, config.databasePoolSize || 10));
+    this.loadProvider = loadProvider;
+    this.memoryPaused = false;
+    this.dispatching = false;
     this.leaseSeconds = 120;
     this.started = false;
     this.stopping = false;
@@ -137,22 +144,72 @@ class ExtractionService {
       dns: this.dnsValidator.snapshot(),
       doh: { ...this.dnsResolver.metrics, byType: { ...this.dnsResolver.metrics.byType } },
       domains: this.domainScheduler.snapshot(),
-      activeJobs: this.jobLoops.size
+      activeJobs: this.jobLoops.size,
+      jobCapacity: this.maxConcurrentJobs,
+      memoryPaused: this.memoryPaused
     };
+  }
+
+  shouldAdmitWork() {
+    if (!this.loadProvider) return true;
+    const load = this.loadProvider();
+    const pressure = Number(load.heapRatio || 0) >= 0.8 || Number(load.memoryRatio || 0) >= 0.9 ||
+      Boolean(load.activeSwapPressure);
+    const recovered = Number(load.heapRatio || 0) < 0.7 && Number(load.memoryRatio || 0) < 0.85 &&
+      !load.activeSwapPressure;
+    if (this.memoryPaused ? recovered : pressure) {
+      this.memoryPaused = !this.memoryPaused;
+      this.logger?.info?.({ memoryPaused: this.memoryPaused, heapRatio: load.heapRatio,
+        memoryRatio: load.memoryRatio, rssBytes: load.rssBytes, externalBytes: load.externalBytes },
+      'Extractor memory admission changed');
+    }
+    return !this.memoryPaused;
+  }
+
+  async dispatchJobs() {
+    if (!this.started || this.stopping || this.dispatching || !this.repository.listRunnableJobIds) return;
+    this.dispatching = true;
+    try {
+      this.httpPool.maybeAdjust();
+      this.dnsValidator.pool?.maybeAdjust?.();
+      if (!this.shouldAdmitWork()) return;
+      const available = Math.max(0, this.maxConcurrentJobs - this.jobLoops.size);
+      const ids = await this.repository.listRunnableJobIds(Math.max(1, available), [...this.jobLoops.keys()]);
+      if (!available && ids.length) {
+        const oldest = [...this.jobControls.values()].sort((a, b) => a.startedAt - b.startedAt)[0];
+        if (oldest && this.clock() - oldest.startedAt >= 1000) oldest.yieldRequested = true;
+        return;
+      }
+      for (const id of ids.slice(0, available)) this.scheduleJob(id);
+    } catch (error) {
+      this.logger?.warn?.({ err: error }, 'Extraction job dispatch failed');
+    } finally {
+      this.dispatching = false;
+    }
   }
 
   async start() {
     if (this.started) return { recoveredJobs: [] };
     this.started = true;
     this.stopping = false;
-    const recovered = await this.repository.recoverJobs({ force: true });
+    let recovered;
+    try {
+      recovered = await this.repository.recoverJobs({ force: true, limit: this.maxConcurrentJobs });
+    } catch (error) {
+      this.started = false;
+      throw error;
+    }
     this.recoveryTimer = setInterval(() => {
-      this.repository.reclaimExpiredRunningTasks?.().catch((error) => {
+      this.domainScheduler.prune();
+      this.dnsResolver.prune();
+      Promise.resolve().then(() => this.repository.reclaimExpiredRunningTasks?.()).catch((error) => {
         this.logger?.warn?.({ err: error }, 'Expired lease recovery failed');
       });
     }, 5000);
     this.recoveryTimer.unref?.();
-    for (const jobId of recovered) this.scheduleJob(jobId);
+    this.dispatchTimer = setInterval(() => { void this.dispatchJobs(); }, 1000);
+    this.dispatchTimer.unref?.();
+    await this.dispatchJobs();
     return { recoveredJobs: recovered };
   }
 
@@ -160,12 +217,16 @@ class ExtractionService {
     this.started = false;
     this.stopping = true;
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+    if (this.dispatchTimer) clearInterval(this.dispatchTimer);
     for (const control of this.jobControls.values()) {
       control.abort.abort();
     }
     const pending = [...this.jobLoops.values()];
     await Promise.allSettled(pending);
     this.jobLoops.clear();
+    this.jobControls.clear();
+    this.domainScheduler.domains.clear();
+    this.dnsValidator.inFlight?.clear?.();
     if (closeResources) {
       if (this.ownsBrowser && this.browserManager?.close) {
         await this.browserManager.close().catch(() => {});
@@ -246,20 +307,24 @@ class ExtractionService {
       batchSize: resolvedBatchSize,
       maxAttempts: this.config.maxAttempts
     });
-    if (result.created && this.started) {
-      this.scheduleJob(result.job.job_id);
-    }
+    if (result.created && this.started) this.scheduleJob(result.job.job_id);
     return result;
   }
 
   scheduleJob(jobId) {
     if (this.jobLoops.has(jobId)) return this.jobLoops.get(jobId);
+    if (!this.started || this.stopping || this.jobLoops.size >= this.maxConcurrentJobs ||
+        !this.shouldAdmitWork()) {
+      if (this.started) void this.dispatchJobs();
+      return null;
+    }
     const loop = this.runJob(jobId)
       .catch((error) => {
         this.logger?.error?.({ jobId, err: error }, 'Extraction job loop crashed');
       })
       .finally(() => {
         this.jobLoops.delete(jobId);
+        if (this.started) void this.dispatchJobs();
       });
     this.jobLoops.set(jobId, loop);
     return loop;
@@ -320,6 +385,8 @@ class ExtractionService {
     control.paused = false;
     control.abort = new AbortController();
     control.startedAt = this.clock();
+    control.yieldRequested = false;
+    control.activeWebsiteWorkers = 0;
     try {
       while (!this.stopping) {
         const job = await this.repository.markJobRunning(jobId);
@@ -328,6 +395,10 @@ class ExtractionService {
         this.stats.jobsStarted += 1;
         this.logger?.info?.({ jobId, mode: job.mode, filters: job.filters }, 'Extraction job started');
         await this.processJob(job, control);
+        if (control.yieldRequested && !control.paused && !this.stopping) {
+          this.logger?.info?.({ jobId }, 'Extraction job yielded its in-memory slot');
+          return;
+        }
         const after = await this.repository.getJob(jobId);
         if (!after) return;
         if (after.status === 'paused' || control.paused) return;
@@ -379,7 +450,8 @@ class ExtractionService {
     const jobId = job.job_id;
     let crawling = true;
     let validationError;
-    const stopped = () => control.paused || control.abort.signal.aborted || this.stopping;
+    const stopped = () => control.paused || control.abort.signal.aborted ||
+      control.yieldRequested || this.stopping;
     // Observations and validation state live in PostgreSQL. After a crash this
     // loop picks up pending/due emails even if no website remains to crawl.
     const validation = (async () => {
@@ -401,11 +473,13 @@ class ExtractionService {
           return this.repository.claimWebsiteTasks(jobId, slots, this.config.workerId, this.leaseSeconds);
         },
         acquireSlot: async () => {
-          if (stopped() || !(await this.repository.countEligibleWebsiteTasks(jobId))) return null;
+          if (stopped() || !this.shouldAdmitWork() ||
+              !(await this.repository.countEligibleWebsiteTasks(jobId))) return null;
           return this.websiteSlots.acquire(jobId, control.abort.signal);
         },
         process: async task => {
           await this.processWebsiteTask(job, task, control);
+          control.completedWebsiteWorkers = (control.completedWebsiteWorkers || 0) + 1;
           await this.persistJobProgress(jobId, control);
         },
         onActive: count => { control.activeWebsiteWorkers = count; },
@@ -477,13 +551,17 @@ class ExtractionService {
   async skipOutsideSocialProfile(job, task) {
     const scope = socialProfileScope(task.normalized_url);
     if (!scope) return 0;
-    const open = await this.repository.listOpenPageTasks(task.task_id);
-    const outside = open.filter((page) => !socialPageInScope(scope, page.normalized_url));
-    if (!outside.length) return 0;
-    const skipped = await this.repository.skipPageTasks(
-      outside.map((page) => page.page_task_id),
-      'outside_social_profile'
-    );
+    let skipped = 0;
+    let cursor = null;
+    for (;;) {
+      const open = await this.repository.listOpenPageTasks(task.task_id, { afterId: cursor, limit: 250 });
+      if (!open.length) break;
+      const outside = open.filter((page) => !socialPageInScope(scope, page.normalized_url));
+      if (outside.length) skipped += await this.repository.skipPageTasks(
+        outside.map((page) => page.page_task_id), 'outside_social_profile');
+      cursor = open[open.length - 1].page_task_id;
+      if (open.length < 250) break;
+    }
     if (!skipped) return 0;
     this.stats.socialPagesSkipped += skipped;
     await this.repository.updateWebsiteTaskProgress(task.task_id, {
@@ -578,7 +656,7 @@ class ExtractionService {
     try {
       await this.skipOutsideSocialProfile(job, task);
       while (!this.stopping) {
-        if (control.paused || control.abort.signal.aborted) {
+        if (control.paused || control.abort.signal.aborted || control.yieldRequested) {
           await this.repository.releaseWebsiteTask(task.task_id, {
             decrementAttempt: false, workerId: this.config.workerId, leaseGeneration: task.lease_generation
           });
@@ -596,6 +674,11 @@ class ExtractionService {
         );
         if (!owned) return;
         if (control.paused || control.abort.signal.aborted) continue;
+        if (!this.shouldAdmitWork()) {
+          const counts = await this.repository.getPageTaskCounts(task.task_id);
+          await this.deferWebsite(task, baseMetrics, counts, 1000);
+          return;
+        }
         const pageTask = await this.repository.claimNextPageTask(
           task.task_id, this.config.workerId, this.leaseSeconds
         );
@@ -860,6 +943,7 @@ class ExtractionService {
 
   async fetchWithBrowser(url, hostname, control) {
     if (control?.abort?.signal?.aborted) return { aborted: true };
+    if (!this.shouldAdmitWork()) return { deferred: true, retryAfterMs: 1000, reason: 'memory_pressure' };
     const reserved = this.reserveDomain(hostname, control.abort.signal);
     if (!reserved?.release) return { deferred: true, retryAfterMs: reserved?.delayMs || 1000 };
     const releaseDomain = reserved.release;
@@ -1406,6 +1490,7 @@ class ExtractionService {
   }
 
   async validateJobEmails(jobId, control) {
+    if (!this.shouldAdmitWork()) return { validated: 0, aborted: false };
     const emails = await this.repository.getPendingEmailsForJob(jobId);
     if (!emails.length) return { validated: 0, aborted: false };
     const queue = [...emails];
@@ -1415,6 +1500,7 @@ class ExtractionService {
     const workerCount = Math.min(Math.max(1, this.config.dnsConcurrency), queue.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (queue.length) {
+        if (!this.shouldAdmitWork()) return;
         if (control.paused || control.abort.signal.aborted || this.stopping) {
           aborted = true;
           return;
@@ -1558,6 +1644,10 @@ class ExtractionService {
     let validation;
     let validatedTotal = 0;
     do {
+      while (!this.shouldAdmitWork() && !control.paused && !this.stopping) {
+        await sleep(200, control.abort.signal);
+      }
+      if (control.paused || this.stopping) return null;
       validation = await this.validateJobEmails(jobId, control);
       validatedTotal += validation.validated;
     } while (!validation.aborted && (await this.repository.getPendingEmailsForJob(jobId, 1)).length);

@@ -20,15 +20,13 @@ test('T11.0 resource profiler scales across low, medium, and high capacity envir
   const high = profileResources({
     hostCpus: 16, hostTotalBytes: 64 * GiB, availableBytes: 56 * GiB, diskAvailableBytes: 200 * GiB
   });
-  assert.equal(low.feasible, true);
+  assert.equal(low.feasible, false, 'the measured M07 workload does not fit this 4 GiB host');
   assert.equal(med.feasible, true);
   assert.equal(high.feasible, true);
   assert.ok(Number(high.env.EXTRACTOR_HTTP_CONCURRENCY) >= Number(med.env.EXTRACTOR_HTTP_CONCURRENCY));
-  assert.ok(Number(med.env.EXTRACTOR_HTTP_CONCURRENCY) >= Number(low.env.EXTRACTOR_HTTP_CONCURRENCY));
-  assert.ok(Number(low.env.EXTRACTOR_HTTP_MIN_CONCURRENCY) <= Number(low.env.EXTRACTOR_HTTP_CONCURRENCY));
-  assert.ok(Number(med.env.MAPS_DETAIL_CONCURRENCY) >= Number(low.env.MAPS_DETAIL_CONCURRENCY));
-  assert.ok(high.budgetsMiB.reassignedToM07 > 0, 'unused M04 budget must be reassigned to M07 on high-capacity hosts');
-  assert.ok(high.budgetsMiB.totalAllocated <= high.detected.effectiveMemoryMiB);
+  assert.match(low.reason, /measured M07 heap/);
+  assert.ok(Number(med.env.MAPS_DETAIL_CONCURRENCY) >= 1);
+  assert.ok(high.budgetsMiB.totalAllocated <= high.detected.usableMemoryMiB);
   const compose = require('node:fs').readFileSync('compose.yaml', 'utf8');
   for (const key of Object.keys(med.env)) {
     assert.ok(compose.includes(`\${${key}:`), `compose.yaml must propagate ${key}`);
@@ -45,16 +43,17 @@ test('T11.0 resource profiler respects cgroup CPU quota, cpuset, memory limits, 
     hostCpus: 16, cgroupCpuQuota: 2, cpusetCount: 3,
     hostTotalBytes: 64 * GiB, cgroupMemoryLimitBytes: 6 * GiB, cgroupMemoryUsedBytes: 1 * GiB
   });
-  assert.equal(restricted.feasible, true);
+  assert.equal(restricted.feasible, false);
   assert.equal(restricted.detected.effectiveCpus, 2);
   assert.equal(restricted.detected.effectiveMemoryMiB, 6144);
   assert.equal(restricted.detected.usableMemoryMiB, 5120);
+  assert.match(restricted.reason, /measured M07 heap/);
 
   const tiny = profileResources({
     hostCpus: 1, hostTotalBytes: 1 * GiB, availableBytes: 512 * MiB
   });
   assert.equal(tiny.feasible, false);
-  assert.match(tiny.reason, /below minimum required/);
+  assert.match(tiny.reason, /measured M07 heap/);
 });
 
 test('T11.2 retry transition keeps lease releasing instead of freeing slot when M04 retains a plan', async () => {

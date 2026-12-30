@@ -123,6 +123,7 @@ class AdaptiveSemaphore {
       this.totalQueueWaitMs += queueWaitMs;
       this.totalLatencyMs += executionLatencyMs;
       this.latencies.push(executionLatencyMs);
+      if (!this.adaptive && this.latencies.length > 256) this.latencies.shift();
       if (failed) this.failures += 1;
       this.maybeAdjust(finishedAt);
     }
@@ -145,20 +146,22 @@ class AdaptiveSemaphore {
     if (!this.adaptive) return;
     if (now - this.lastAdjustAt < this.intervalMs) return;
     const sample = this.completed;
-    if (sample < 4) return;
-    const failureRate = this.failures / sample;
-    const rateLimitRate = this.rateLimitErrors / sample;
-    const avgLatency = this.totalLatencyMs / sample;
-    const avgQueueWait = this.totalQueueWaitMs / sample;
-    const medianLatency = this.medianLatencyMs();
     const load = this.loadProvider();
+    const resourcePressure = load.cpuRatio > 0.9 || load.memoryRatio > 0.92 ||
+      Number(load.heapRatio || 0) > 0.85 ||
+      Boolean(load.activeSwapPressure) || Number(load.ioPressureSomeAvg10 || 0) > 60;
+    // Pressure must reduce admission even when no request has completed yet.
+    // Conversely, an idle pool must be able to regain capacity after GC.
+    if (sample < 4 && !resourcePressure && !(sample === 0 && this.semaphore.max < this.max)) return;
+    const failureRate = sample ? this.failures / sample : 0;
+    const rateLimitRate = sample ? this.rateLimitErrors / sample : 0;
+    const avgLatency = sample ? this.totalLatencyMs / sample : 0;
+    const avgQueueWait = sample ? this.totalQueueWaitMs / sample : 0;
+    const medianLatency = this.medianLatencyMs();
     const previousLimit = this.semaphore.max;
     let next = previousLimit;
     let reason = 'steady';
 
-    const resourcePressure = load.cpuRatio > 0.9 || load.memoryRatio > 0.92 ||
-      Number(load.heapRatio || 0) > 0.85 ||
-      Boolean(load.activeSwapPressure) || Number(load.ioPressureSomeAvg10 || 0) > 60;
     const systemicFailures = failureRate > 0.25 || rateLimitRate > 0.25;
     const systemicLatency = medianLatency > load.latencyBudgetMs;
 

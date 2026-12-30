@@ -4,9 +4,14 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
+// The failing Oracle E2E retained about 1.96 GiB after GC. This is a
+// provisional safety high-water mark, not a measured normal requirement.
+// The short T13.2 fixture is too small to replace it for deployment sizing.
+const OBSERVED_M07_RETAINED_HEAP_BYTES = Math.ceil(1.96 * GiB);
 
 function readText(filePath) {
   try {
@@ -44,6 +49,33 @@ function parseMeminfo(text) {
     if (match) out[match[1]] = Number(match[2]) * 1024;
   }
   return out;
+}
+
+function parseDockerMemory(value) {
+  const match = String(value || '').match(/^\s*([\d.]+)\s*(B|KiB|MiB|GiB|TiB)/i);
+  if (!match) return 0;
+  const units = { b: 1, kib: 1024, mib: MiB, gib: GiB, tib: 1024 * GiB };
+  return Number(match[1]) * units[match[2].toLowerCase()];
+}
+
+function runningServiceMemory() {
+  try {
+    const projectDir = path.resolve(__dirname, '..');
+    const ids = execFileSync('docker', ['compose', 'ps', '-q'], {
+      cwd: projectDir, encoding: 'utf8', timeout: 5000
+    }).trim().split(/\s+/).filter(Boolean);
+    if (!ids.length) return { core: 0, maps: 0, extractor: 0 };
+    const output = execFileSync('docker', ['stats', '--no-stream',
+      '--format', '{{.Name}}\t{{.MemUsage}}', ...ids], { encoding: 'utf8', timeout: 5000 });
+    return output.split('\n').reduce((usage, line) => {
+      const [name, memoryText] = line.split('\t');
+      const bytes = parseDockerMemory(memoryText);
+      if (/email-extractor/.test(name || '')) usage.extractor += bytes;
+      else if (/maps-worker/.test(name || '')) usage.maps += bytes;
+      else if (/(?:postgres|rabbitmq|geographic-discovery|search-planner|coverage-engine|deduplication|copilot-scheduler|email-copilot)/.test(name || '')) usage.core += bytes;
+      return usage;
+    }, { core: 0, maps: 0, extractor: 0 });
+  } catch { return { core: 0, maps: 0, extractor: 0 }; }
 }
 
 function detectSystemSnapshot() {
@@ -95,6 +127,7 @@ function detectSystemSnapshot() {
     diskAvailableBytes = null;
   }
 
+  const runningServices = runningServiceMemory();
   return {
     hostCpus,
     cgroupCpuQuota,
@@ -104,6 +137,9 @@ function detectSystemSnapshot() {
     availableBytes,
     cgroupMemoryLimitBytes,
     cgroupMemoryUsedBytes,
+    runningCoreServicesBytes: runningServices.core,
+    runningMapsBytes: runningServices.maps,
+    runningExtractorBytes: runningServices.extractor,
     swapTotalBytes,
     swapFreeBytes,
     diskAvailableBytes,
@@ -132,84 +168,123 @@ function profileResources(snapshot = detectSystemSnapshot()) {
     ? Math.min(hostTotalBytes || snapshot.cgroupMemoryLimitBytes, snapshot.cgroupMemoryLimitBytes)
     : hostTotalBytes;
 
-  const existingUsedBytes = Math.max(
-    0,
-    Number(snapshot.cgroupMemoryUsedBytes) ||
-      (hostTotalBytes > 0 && Number.isFinite(snapshot.availableBytes)
-        ? Math.max(0, hostTotalBytes - snapshot.availableBytes)
-        : 0)
-  );
-  const usableMemoryBytes = Math.max(0, effectiveMemoryBytes - existingUsedBytes);
+  const hostAvailableBytes = Number.isFinite(snapshot.availableBytes)
+    ? Math.max(0, Number(snapshot.availableBytes)) : effectiveMemoryBytes;
+  const cgroupHeadroomBytes = Number.isFinite(snapshot.cgroupMemoryLimitBytes) &&
+    snapshot.cgroupMemoryLimitBytes > 0 && Number.isFinite(snapshot.cgroupMemoryUsedBytes)
+    ? Math.max(0, snapshot.cgroupMemoryLimitBytes - snapshot.cgroupMemoryUsedBytes)
+    : effectiveMemoryBytes;
+  const usableMemoryBytes = Math.min(effectiveMemoryBytes, hostAvailableBytes, cgroupHeadroomBytes);
+  const existingUsedBytes = Math.max(0, effectiveMemoryBytes - usableMemoryBytes);
+  const detected = {
+    hostCpus, effectiveCpus: Number(effectiveCpus.toFixed(2)),
+    hostTotalMiB: Math.round(hostTotalBytes / MiB),
+    effectiveMemoryMiB: Math.round(effectiveMemoryBytes / MiB),
+    existingUsedMiB: Math.round(existingUsedBytes / MiB),
+    usableMemoryMiB: Math.round(usableMemoryBytes / MiB),
+    swapTotalMiB: Math.round((Number(snapshot.swapTotalBytes) || 0) / MiB),
+    swapFreeMiB: Math.round((Number(snapshot.swapFreeBytes) || 0) / MiB),
+    diskAvailableMiB: snapshot.diskAvailableBytes === null || snapshot.diskAvailableBytes === undefined
+      ? null : Math.round(snapshot.diskAvailableBytes / MiB)
+  };
 
-  // Calibrated baseline footprints (bytes).
-  const osAndServicesReserveBytes = Math.min(
-    Math.round(effectiveMemoryBytes * 0.25),
-    1536 * MiB
-  );
+  // Availability already accounts for host and operating-system memory use.
   const postgresReserveBytes = clampInt(effectiveMemoryBytes * 0.12, 256 * MiB, 2 * GiB);
   const rabbitmqReserveBytes = clampInt(effectiveMemoryBytes * 0.05, 192 * MiB, 768 * MiB);
-  const safetyHeadroomBytes = Math.max(256 * MiB, Math.round(effectiveMemoryBytes * 0.10));
+  const safetyHeadroomBytes = Math.max(256 * MiB, Math.round(usableMemoryBytes * 0.10));
   const coreServicesMinBytes = 768 * MiB; // M01 + M03 + M05 + M06 + M08 + M09 baseline
 
-  const fixedOverheadBytes = osAndServicesReserveBytes + postgresReserveBytes +
-    rabbitmqReserveBytes + safetyHeadroomBytes + coreServicesMinBytes;
+  const runningServicesReserveBytes = postgresReserveBytes + rabbitmqReserveBytes + coreServicesMinBytes;
+  // Host/cgroup availability already excludes OS use. Offset service reserves
+  // only with measured running core containers, not unrelated host processes.
+  // A container can be credited only against memory already absent from the
+  // available host/cgroup budget. This also guards synthetic or stale stats.
+  let measuredUsedBytes = existingUsedBytes;
+  const coveredServicesBytes = Math.min(runningServicesReserveBytes, measuredUsedBytes,
+    Math.max(0, Number(snapshot.runningCoreServicesBytes) || 0));
+  measuredUsedBytes -= coveredServicesBytes;
+  const uncoveredServicesBytes = runningServicesReserveBytes - coveredServicesBytes;
+  const fixedOverheadBytes = uncoveredServicesBytes + safetyHeadroomBytes;
 
-  const minimumRequiredBytes = 2048 * MiB;
-  if (effectiveMemoryBytes < minimumRequiredBytes) {
+  const runningMapsBytes = Math.min(measuredUsedBytes,
+    Math.max(0, Number(snapshot.runningMapsBytes) || 0));
+  measuredUsedBytes -= runningMapsBytes;
+  const runningExtractorBytes = Math.min(measuredUsedBytes,
+    Math.max(0, Number(snapshot.runningExtractorBytes) || 0));
+  const workloadPoolBytes = usableMemoryBytes - fixedOverheadBytes +
+    runningMapsBytes + runningExtractorBytes;
+  const observedRetainedHeapBytes = Number(snapshot.observedExtractorRetainedHeapBytes) > 0
+    ? Number(snapshot.observedExtractorRetainedHeapBytes) : OBSERVED_M07_RETAINED_HEAP_BYTES;
+  let extractorHeapMiB = Math.ceil(observedRetainedHeapBytes / 0.85 / MiB);
+  let extractorHeapBytes = extractorHeapMiB * MiB;
+  // Native Node allocations include TLS, DNS, response buffers and V8 metadata.
+  let nodeNativeReserveBytes = Math.ceil(extractorHeapBytes * 0.15);
+  // Browser base includes the shared Chromium process; later contexts add less.
+  const m04BrowserCost = count => count ? 280 * MiB + (count - 1) * 180 * MiB : 0;
+  const m07BrowserCost = count => count ? 300 * MiB + (count - 1) * 180 * MiB : 0;
+  const httpNativeCostBytes = 4 * MiB; // bounded response buffer plus TLS overhead
+  const dnsNativeCostBytes = MiB; // resolver/socket state outside old space
+  const baseWorkloadBytes = extractorHeapBytes + nodeNativeReserveBytes +
+    m04BrowserCost(1) + m07BrowserCost(1) + httpNativeCostBytes + dnsNativeCostBytes;
+  if (workloadPoolBytes < baseWorkloadBytes) {
     return {
       feasible: false,
-      reason: `Effective memory (${Math.round(effectiveMemoryBytes / MiB)} MiB) is below minimum required (${Math.round(minimumRequiredBytes / MiB)} MiB).`,
-      detected: { effectiveCpus, effectiveMemoryBytes, usableMemoryBytes, existingUsedBytes },
+      reason: `Available workload memory (${Math.floor(Math.max(0, workloadPoolBytes) / MiB)} MiB) cannot cover the measured M07 heap (${extractorHeapMiB} MiB), native reserve, one browser per service and one HTTP/DNS worker (${Math.ceil(baseWorkloadBytes / MiB)} MiB required).`,
+      detected,
+      budgetsMiB: { uncoveredServicesReserve: Math.ceil(uncoveredServicesBytes / MiB),
+        safetyHeadroom: Math.ceil(safetyHeadroomBytes / MiB), requiredWorkload: Math.ceil(baseWorkloadBytes / MiB) },
       env: {}
     };
   }
-
-  const workloadPoolBytes = Math.max(0, usableMemoryBytes - fixedOverheadBytes);
-  // Conservative calibrated costs per worker:
-  // M04 detail browser context ~ 280 MiB, M07 browser context ~ 250 MiB,
-  // M07 HTTP worker ~ 16 MiB, M07 DNS worker ~ 4 MiB.
-  const m04InitialBudgetBytes = Math.round(workloadPoolBytes * 0.45);
-  const m07InitialBudgetBytes = Math.max(0, workloadPoolBytes - m04InitialBudgetBytes);
-
-  const detailConcurrency = clampInt(
-    Math.min(effectiveCpus, m04InitialBudgetBytes / (280 * MiB)),
-    1,
-    4
-  );
-  const m04AllocatedBytes = detailConcurrency * 280 * MiB;
-  const unusedM04Bytes = Math.max(0, m04InitialBudgetBytes - m04AllocatedBytes);
-  const m07EffectiveBudgetBytes = m07InitialBudgetBytes + unusedM04Bytes;
-
-  const extractorBrowserConcurrency = clampInt(
-    Math.min(Math.max(1, Math.floor(effectiveCpus / 2)), m07EffectiveBudgetBytes / (300 * MiB)),
-    1,
-    4
-  );
-  const m07BrowserAllocatedBytes = extractorBrowserConcurrency * 300 * MiB;
-  const m07WorkerBudgetBytes = Math.max(0, m07EffectiveBudgetBytes - m07BrowserAllocatedBytes);
-  // If M07 hits its caps, note unused headroom in budgets (never exceeds usableMemoryBytes).
-  const httpMax = clampInt(
-    Math.min(effectiveCpus * 6, Math.max(4, Math.floor((m07WorkerBudgetBytes * 0.75) / (20 * MiB)))),
-    4,
-    48
-  );
-  const httpMin = clampInt(Math.max(2, Math.floor(httpMax * 0.2)), 2, Math.min(8, httpMax));
-  const dnsMax = clampInt(
-    Math.min(effectiveCpus * 6, Math.max(4, Math.floor((m07WorkerBudgetBytes * 0.25) / (6 * MiB)))),
-    4,
-    48
-  );
-  const dnsMin = clampInt(Math.max(2, Math.floor(dnsMax * 0.2)), 2, Math.min(8, dnsMax));
-  const m07WorkersAllocatedBytes = (httpMax * 20 * MiB) + (dnsMax * 6 * MiB);
-  const heapBudgetBytes = Math.max(0, m07EffectiveBudgetBytes -
-    m07BrowserAllocatedBytes - m07WorkersAllocatedBytes);
-  const extractorHeapMiB = Math.max(128, Math.floor(
-    heapBudgetBytes * 0.7 / MiB));
-  const m07AllocatedBytes = m07BrowserAllocatedBytes + m07WorkersAllocatedBytes + extractorHeapMiB * MiB;
-  const domainConcurrency = clampInt(Math.min(3, Math.floor(httpMax / 6)), 1, 3);
-  const extractionWorkerCapacity = clampInt(httpMax, 4, 64);
+  let remainingBytes = workloadPoolBytes - baseWorkloadBytes;
+  let detailConcurrency = 1;
+  let extractorBrowserConcurrency = 1;
+  let httpMax = 1;
+  let dnsMax = 1;
+  const cpuWorkerCap = Math.max(1, Math.floor(effectiveCpus * 6));
+  // Add workers only when their incremental native cost fits. JS working sets
+  // already live inside the reserved heap and are not charged again here.
+  for (;;) {
+    let added = false;
+    for (const kind of ['http', 'dns']) {
+      const count = kind === 'http' ? httpMax : dnsMax;
+      if (count >= Math.min(48, cpuWorkerCap)) continue;
+      const retainedIncrement = kind === 'http'
+        ? (count >= 18 ? 20 * MiB : 0)
+        : (count >= 20 ? 6 * MiB : 0);
+      const heapIncrement = Math.ceil(retainedIncrement / 0.85);
+      const cost = (kind === 'http' ? httpNativeCostBytes : dnsNativeCostBytes) +
+        heapIncrement + Math.ceil(heapIncrement * 0.15);
+      if (remainingBytes < cost) continue;
+      if (kind === 'http') httpMax++;
+      else dnsMax++;
+      remainingBytes -= cost;
+      extractorHeapBytes += heapIncrement;
+      nodeNativeReserveBytes += Math.ceil(heapIncrement * 0.15);
+      added = true;
+    }
+    if (!added) break;
+  }
+  while (remainingBytes >= 180 * MiB && extractorBrowserConcurrency < Math.min(4, Math.max(1, Math.floor(effectiveCpus / 2)))) {
+    extractorBrowserConcurrency++; remainingBytes -= 180 * MiB;
+  }
+  while (remainingBytes >= 180 * MiB && detailConcurrency < Math.min(4, Math.max(1, Math.floor(effectiveCpus)))) {
+    detailConcurrency++; remainingBytes -= 180 * MiB;
+  }
+  const httpMin = Math.min(httpMax, Math.max(1, Math.floor(httpMax * 0.2)));
+  const dnsMin = Math.min(dnsMax, Math.max(1, Math.floor(dnsMax * 0.2)));
+  const m04AllocatedBytes = m04BrowserCost(detailConcurrency);
+  extractorHeapMiB = Math.ceil(extractorHeapBytes / MiB);
+  const m07BrowserAllocatedBytes = m07BrowserCost(extractorBrowserConcurrency);
+  const m07WorkersAllocatedBytes = httpMax * httpNativeCostBytes + dnsMax * dnsNativeCostBytes;
+  const m07AllocatedBytes = extractorHeapBytes + nodeNativeReserveBytes + m07BrowserAllocatedBytes + m07WorkersAllocatedBytes;
+  const m07EffectiveBudgetBytes = Math.max(0, workloadPoolBytes - m04AllocatedBytes);
+  const domainConcurrency = Math.min(3, Math.max(1, Math.floor(httpMax / 6)));
+  const extractionWorkerCapacity = httpMax;
   const minFreeMemoryRatio = effectiveMemoryBytes <= 4 * GiB ? 0.08 : (effectiveMemoryBytes <= 8 * GiB ? 0.06 : 0.05);
-  const totalAllocatedBytes = fixedOverheadBytes + m04AllocatedBytes + m07AllocatedBytes;
+  const totalAllocatedBytes = fixedOverheadBytes +
+    Math.max(0, m04AllocatedBytes - runningMapsBytes) +
+    Math.max(0, m07AllocatedBytes - runningExtractorBytes);
 
   // Every variable emitted here matches an actual env var consumed by compose.yaml and service config.js.
   const env = {
@@ -226,30 +301,21 @@ function profileResources(snapshot = detectSystemSnapshot()) {
   };
 
   return {
-    feasible: totalAllocatedBytes <= effectiveMemoryBytes,
-    detected: {
-      hostCpus,
-      effectiveCpus: Number(effectiveCpus.toFixed(2)),
-      hostTotalMiB: Math.round(hostTotalBytes / MiB),
-      effectiveMemoryMiB: Math.round(effectiveMemoryBytes / MiB),
-      existingUsedMiB: Math.round(existingUsedBytes / MiB),
-      usableMemoryMiB: Math.round(usableMemoryBytes / MiB),
-      swapTotalMiB: Math.round((Number(snapshot.swapTotalBytes) || 0) / MiB),
-      swapFreeMiB: Math.round((Number(snapshot.swapFreeBytes) || 0) / MiB),
-      diskAvailableMiB: snapshot.diskAvailableBytes === null
-        ? null
-        : Math.round(snapshot.diskAvailableBytes / MiB)
-    },
+    feasible: totalAllocatedBytes <= usableMemoryBytes,
+    detected,
     budgetsMiB: {
-      osAndServicesReserve: Math.round(osAndServicesReserveBytes / MiB),
       postgresReserve: Math.round(postgresReserveBytes / MiB),
       rabbitmqReserve: Math.round(rabbitmqReserveBytes / MiB),
       safetyHeadroom: Math.round(safetyHeadroomBytes / MiB),
       coreServicesMin: Math.round(coreServicesMinBytes / MiB),
+      runningCoreServices: Math.round(coveredServicesBytes / MiB),
+      runningMaps: Math.round(runningMapsBytes / MiB),
+      runningExtractor: Math.round(runningExtractorBytes / MiB),
+      uncoveredServicesReserve: Math.round(uncoveredServicesBytes / MiB),
+      nodeHeap: extractorHeapMiB,
+      nodeNativeReserve: Math.ceil(nodeNativeReserveBytes / MiB),
       workloadPool: Math.round(workloadPoolBytes / MiB),
-      m04InitialBudget: Math.round(m04InitialBudgetBytes / MiB),
       m04Allocated: Math.round(m04AllocatedBytes / MiB),
-      reassignedToM07: Math.round(unusedM04Bytes / MiB),
       m07EffectiveBudget: Math.round(m07EffectiveBudgetBytes / MiB),
       m07Allocated: Math.round(m07AllocatedBytes / MiB),
       totalAllocated: Math.round(totalAllocatedBytes / MiB)

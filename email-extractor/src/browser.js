@@ -45,6 +45,7 @@ class BrowserManager {
     this.contexts.add(context);
     const blockedRequests = [];
     let page = null;
+    let onAbort = null;
     try {
       await context.route('**/*', async (route) => {
         const request = route.request();
@@ -67,7 +68,7 @@ class BrowserManager {
       page = await context.newPage();
       page.setDefaultNavigationTimeout(this.config.browserNavigationTimeoutMs);
       page.setDefaultTimeout(this.config.browserNavigationTimeoutMs);
-      const onAbort = () => {
+      onAbort = () => {
         context.close().catch(() => {});
       };
       if (signal) {
@@ -165,6 +166,7 @@ class BrowserManager {
         blockedRequests
       };
     } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
       this.contexts.delete(context);
       await context.close().catch(() => {});
     }
