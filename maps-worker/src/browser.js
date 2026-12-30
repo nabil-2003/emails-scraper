@@ -35,6 +35,8 @@ class BrowserManager {
     this.contexts = new Set();
     this.detailContexts = new Set();
     this.idleDetailPages = [];
+    this.maxIdleDetailPages = Math.max(0, Number(config.maxIdleDetailPages ?? Math.min(2, config.detailConcurrency || 1)));
+    this.maxDetailPagesPerContext = Math.max(1, Number(config.maxDetailPagesPerContext ?? 25));
   }
 
   async getBrowser() {
@@ -76,8 +78,14 @@ class BrowserManager {
   }
 
   async borrowDetailPage() {
-    const idle = this.idleDetailPages.pop();
-    if (idle) return idle;
+    while (this.idleDetailPages.length) {
+      const idle = this.idleDetailPages.pop();
+      if (idle && this.detailContexts.has(idle.context) && !idle.page?.isClosed?.()) {
+        idle.uses = (idle.uses || 0) + 1;
+        return idle;
+      }
+      await idle?.close?.().catch(() => {});
+    }
     const browser = await this.getBrowser();
     const context = await browser.newContext({
       locale: this.config.locale,
@@ -91,6 +99,7 @@ class BrowserManager {
     return {
       page,
       context,
+      uses: 1,
       close: async () => {
         this.detailContexts.delete(context);
         await context.close().catch(() => {});
@@ -100,6 +109,12 @@ class BrowserManager {
 
   releaseDetailPage(session) {
     if (!session || !this.detailContexts.has(session.context)) return;
+    if (session.page?.isClosed?.() ||
+        (session.uses || 0) >= this.maxDetailPagesPerContext ||
+        this.idleDetailPages.length >= this.maxIdleDetailPages) {
+      void session.close().catch(() => {});
+      return;
+    }
     this.idleDetailPages.push(session);
   }
 

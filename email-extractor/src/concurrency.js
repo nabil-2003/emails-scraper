@@ -90,6 +90,8 @@ class AdaptiveSemaphore {
     this.completed = 0;
     this.failures = 0;
     this.totalLatencyMs = 0;
+    this.totalQueueWaitMs = 0;
+    this.latencies = [];
     this.rateLimitErrors = 0;
     this.limit = this.max;
   }
@@ -103,8 +105,10 @@ class AdaptiveSemaphore {
   }
 
   async run(fn) {
-    const started = this.clock();
+    const enqueuedAt = this.clock();
     const release = await this.semaphore.acquire();
+    const executionStartedAt = this.clock();
+    const queueWaitMs = Math.max(0, executionStartedAt - enqueuedAt);
     let failed = false;
     try {
       return await fn();
@@ -113,48 +117,89 @@ class AdaptiveSemaphore {
       throw error;
     } finally {
       release();
-      const now = this.clock();
+      const finishedAt = this.clock();
+      const executionLatencyMs = Math.max(0, finishedAt - executionStartedAt);
       this.completed += 1;
-      this.totalLatencyMs += Math.max(0, now - started);
+      this.totalQueueWaitMs += queueWaitMs;
+      this.totalLatencyMs += executionLatencyMs;
+      this.latencies.push(executionLatencyMs);
       if (failed) this.failures += 1;
-      if (this.lastErrorRateLimited) this.rateLimitErrors += 1;
-      this.lastErrorRateLimited = false;
-      this.maybeAdjust(now);
+      this.maybeAdjust(finishedAt);
     }
   }
 
   noteRateLimited() {
-    this.lastErrorRateLimited = true;
+    this.rateLimitErrors += 1;
+  }
+
+  medianLatencyMs() {
+    if (!this.latencies.length) return 0;
+    const sorted = this.latencies.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2;
   }
 
   maybeAdjust(now = this.clock()) {
     if (!this.adaptive) return;
     if (now - this.lastAdjustAt < this.intervalMs) return;
-    const elapsed = Math.max(1, now - this.windowStartedAt);
     const sample = this.completed;
     if (sample < 4) return;
     const failureRate = this.failures / sample;
+    const rateLimitRate = this.rateLimitErrors / sample;
     const avgLatency = this.totalLatencyMs / sample;
+    const avgQueueWait = this.totalQueueWaitMs / sample;
+    const medianLatency = this.medianLatencyMs();
     const load = this.loadProvider();
-    let next = this.semaphore.max;
-    const unhealthy = load.cpuRatio > 0.9 || load.memoryRatio > 0.92 ||
-      failureRate > 0.25 || this.rateLimitErrors > 0 || avgLatency > load.latencyBudgetMs;
-    if (unhealthy) {
-      next = Math.max(this.min, this.semaphore.max - Math.max(1, Math.ceil(this.semaphore.max * 0.15)));
-    } else if (load.cpuRatio < 0.7 && load.memoryRatio < 0.85 && failureRate < 0.05 &&
-               avgLatency < load.latencyBudgetMs * 0.6) {
-      next = Math.min(this.max, this.semaphore.max + Math.max(1, Math.ceil(this.max * 0.1)));
+    const previousLimit = this.semaphore.max;
+    let next = previousLimit;
+    let reason = 'steady';
+
+    const resourcePressure = load.cpuRatio > 0.9 || load.memoryRatio > 0.92 ||
+      Boolean(load.activeSwapPressure) || Number(load.ioPressureSomeAvg10 || 0) > 60;
+    const systemicFailures = failureRate > 0.25 || rateLimitRate > 0.25;
+    const systemicLatency = medianLatency > load.latencyBudgetMs;
+
+    if (resourcePressure || systemicFailures || systemicLatency) {
+      next = Math.max(this.min, previousLimit - Math.max(1, Math.ceil(previousLimit * 0.15)));
+      reason = resourcePressure
+        ? 'resource_pressure'
+        : (systemicFailures ? 'systemic_failures' : 'systemic_latency');
+    } else if (load.cpuRatio < 0.7 && load.memoryRatio < 0.85 &&
+               !load.activeSwapPressure && Number(load.ioPressureSomeAvg10 || 0) < 35 &&
+               failureRate < 0.05 &&
+               rateLimitRate <= 0.1 && medianLatency < load.latencyBudgetMs * 0.6) {
+      next = Math.min(this.max, previousLimit + Math.max(1, Math.ceil(this.max * 0.1)));
+      reason = this.queued > 0 ? 'healthy_backlog_recovery' : 'healthy_headroom';
     }
-    if (next !== this.semaphore.max) {
+    if (next !== previousLimit) {
       this.semaphore.setMax(next);
       this.limit = next;
-      this.logger?.info?.({ pool: this.name, limit: next, failureRate, avgLatency, load }, 'Adjusted concurrency');
+      this.logger?.info?.({
+        pool: this.name,
+        previousLimit,
+        limit: next,
+        reason,
+        sample,
+        queued: this.queued,
+        active: this.active,
+        failureRate,
+        rateLimitRate,
+        rateLimitErrors: this.rateLimitErrors,
+        avgLatencyMs: Math.round(avgLatency),
+        medianLatencyMs: Math.round(medianLatency),
+        avgQueueWaitMs: Math.round(avgQueueWait),
+        load
+      }, 'Adjusted concurrency');
     }
     this.lastAdjustAt = now;
     this.windowStartedAt = now;
     this.completed = 0;
     this.failures = 0;
     this.totalLatencyMs = 0;
+    this.totalQueueWaitMs = 0;
+    this.latencies = [];
     this.rateLimitErrors = 0;
   }
 
@@ -169,19 +214,102 @@ class AdaptiveSemaphore {
       adaptive: this.adaptive,
       completed: this.completed,
       failures: this.failures,
-      avgLatencyMs: this.completed ? Math.round(this.totalLatencyMs / this.completed) : 0
+      avgLatencyMs: this.completed ? Math.round(this.totalLatencyMs / this.completed) : 0,
+      medianLatencyMs: Math.round(this.medianLatencyMs()),
+      avgQueueWaitMs: this.completed ? Math.round(this.totalQueueWaitMs / this.completed) : 0,
+      rateLimitErrors: this.rateLimitErrors
     };
   }
 }
 
+let prevCpuStat = null;
+let prevVmSwap = null;
+
+function readProcFile(filePath) {
+  try {
+    return require('node:fs').readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function sampleCpuUtilization() {
+  const text = readProcFile('/proc/stat');
+  if (!text) return null;
+  const line = text.split('\n').find((l) => l.startsWith('cpu '));
+  if (!line) return null;
+  const parts = line.trim().split(/\s+/).slice(1).map(Number);
+  if (parts.length < 5 || parts.some((n) => !Number.isFinite(n))) return null;
+  const idle = (parts[3] || 0) + (parts[4] || 0); // idle + iowait
+  const total = parts.reduce((sum, n) => sum + n, 0);
+  if (!prevCpuStat) {
+    prevCpuStat = { idle, total };
+    return 0;
+  }
+  const totalDelta = total - prevCpuStat.total;
+  const idleDelta = idle - prevCpuStat.idle;
+  prevCpuStat = { idle, total };
+  if (totalDelta <= 0) return 0;
+  return Math.min(1, Math.max(0, 1 - idleDelta / totalDelta));
+}
+
+function sampleActiveSwap() {
+  const text = readProcFile('/proc/vmstat');
+  if (!text) return false;
+  let pswpin = 0;
+  let pswpout = 0;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('pswpin ')) pswpin = Number(line.split(/\s+/)[1]) || 0;
+    else if (line.startsWith('pswpout ')) pswpout = Number(line.split(/\s+/)[1]) || 0;
+  }
+  if (!prevVmSwap) {
+    prevVmSwap = { pswpin, pswpout };
+    return false;
+  }
+  const delta = (pswpin - prevVmSwap.pswpin) + (pswpout - prevVmSwap.pswpout);
+  prevVmSwap = { pswpin, pswpout };
+  return delta > 256;
+}
+
+function samplePsiSomeAvg10(resource) {
+  const text = readProcFile(`/proc/pressure/${resource}`);
+  if (!text) return 0;
+  const line = text.split('\n').find((l) => l.startsWith('some '));
+  const match = line && line.match(/avg10=([0-9.]+)/);
+  return match ? Number(match[1]) : 0;
+}
+
 function defaultLoadProvider() {
   const os = require('node:os');
-  const cpuCount = Math.max(1, os.cpus().length);
-  const load1 = os.loadavg()[0] / cpuCount;
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
-  const memoryRatio = totalMem > 0 ? (totalMem - freeMem) / totalMem : 0;
-  return { cpuRatio: Math.min(1, Math.max(0, load1)), memoryRatio, latencyBudgetMs: 10000 };
+  let memoryRatio = totalMem > 0 ? (totalMem - freeMem) / totalMem : 0;
+
+  const meminfo = readProcFile('/proc/meminfo');
+  if (meminfo) {
+    const totalMatch = meminfo.match(/^MemTotal:\s+(\d+)\s*kB$/m);
+    const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)\s*kB$/m);
+    if (totalMatch && availMatch && Number(totalMatch[1]) > 0) {
+      memoryRatio = Math.min(1, Math.max(0, 1 - Number(availMatch[1]) / Number(totalMatch[1])));
+    }
+  }
+  const cgroupMax = readProcFile('/sys/fs/cgroup/memory.max')?.trim();
+  const cgroupCur = readProcFile('/sys/fs/cgroup/memory.current')?.trim();
+  if (cgroupMax && cgroupMax !== 'max' && Number(cgroupMax) > 0 && Number(cgroupCur) >= 0) {
+    memoryRatio = Math.max(memoryRatio, Math.min(1, Number(cgroupCur) / Number(cgroupMax)));
+  }
+
+  // Use actual /proc/stat CPU counter deltas (never normalized loadavg).
+  const cpuRatio = sampleCpuUtilization();
+  const activeSwapPressure = sampleActiveSwap();
+  const ioPressureSomeAvg10 = samplePsiSomeAvg10('io');
+  return {
+    cpuRatio: cpuRatio === null ? 0 : cpuRatio,
+    memoryRatio,
+    activeSwapPressure,
+    ioPressureSomeAvg10,
+    latencyBudgetMs: 10000
+  };
 }
 
 class DomainScheduler {

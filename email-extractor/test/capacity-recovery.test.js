@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { DomainScheduler, Semaphore } = require('../src/concurrency');
+const { AdaptiveSemaphore, DomainScheduler, Semaphore } = require('../src/concurrency');
 const { replenishWebsites } = require('../src/website-workers');
 const { ExtractionService } = require('../src/service');
 
@@ -105,4 +105,99 @@ test('HTTP 429 schedules the provider delay without waiting in the caller', asyn
   assert.equal(writes[0].patch.nextAttemptAt, '2026-01-01T00:00:45.000Z');
   assert.equal(writes[0].patch.leaseGeneration, 4);
   assert.equal(writes[0].patch.workerId, 'worker-1');
+});
+
+test('AdaptiveSemaphore excludes queue wait from latency and recovers from min concurrency under backlog', async () => {
+  let now = 0;
+  const logs = [];
+  const pool = new AdaptiveSemaphore({
+    name: 'http',
+    max: 20,
+    min: 4,
+    adaptive: true,
+    intervalMs: 5000,
+    clock: () => now,
+    loadProvider: () => ({ cpuRatio: 0.2, memoryRatio: 0.4, latencyBudgetMs: 10000 }),
+    logger: { info: (fields, msg) => logs.push({ fields, msg }) }
+  });
+  pool.semaphore.setMax(4);
+  pool.limit = 4;
+
+  // Simulate 10s of queue wait followed by fast 500ms execution for 10 requests.
+  const tasks = [];
+  for (let i = 0; i < 10; i += 1) {
+    tasks.push(pool.run(async () => {
+      await Promise.resolve();
+      now += 500;
+    }));
+  }
+  // Advance clock while queued so queued tasks see large wait time if measured before acquire.
+  now = 12000;
+  await Promise.all(tasks);
+  pool.maybeAdjust(now);
+
+  assert.ok(pool.limit > 4, `expected pool to recover above min (4), got ${pool.limit}`);
+  assert.ok(pool.limit <= 20);
+  const log = logs.find(entry => entry.fields?.pool === 'http');
+  assert.ok(log);
+  assert.equal(log.fields.previousLimit, 4);
+  assert.equal(log.fields.limit, pool.limit);
+  assert.ok(['healthy_backlog_recovery', 'healthy_headroom'].includes(log.fields.reason));
+  assert.equal(typeof log.fields.sample, 'number');
+  assert.equal(typeof log.fields.medianLatencyMs, 'number');
+  assert.equal(typeof log.fields.avgQueueWaitMs, 'number');
+  assert.equal(typeof log.fields.failureRate, 'number');
+  assert.equal(typeof log.fields.queued, 'number');
+});
+
+test('AdaptiveSemaphore ignores isolated slow sites and single-site 429s, but reduces on systemic overload and recovers', () => {
+  let now = 0;
+  const load = { cpuRatio: 0.2, memoryRatio: 0.4, latencyBudgetMs: 10000 };
+  const pool = new AdaptiveSemaphore({
+    name: 'http',
+    max: 20,
+    min: 4,
+    adaptive: true,
+    intervalMs: 5000,
+    clock: () => now,
+    loadProvider: () => load
+  });
+  pool.semaphore.setMax(4);
+  pool.limit = 4;
+
+  // 1 slow outlier (60s) + 9 fast healthy sites (500ms) + 1 isolated 429 -> should still recover.
+  pool.latencies = [60000, 500, 500, 500, 500, 500, 500, 500, 500, 500];
+  pool.totalLatencyMs = pool.latencies.reduce((a, b) => a + b, 0);
+  pool.completed = 10;
+  pool.noteRateLimited();
+
+  // Reading snapshot must NOT reset controller counters.
+  const snap = pool.snapshot();
+  assert.equal(snap.completed, 10);
+  assert.equal(snap.medianLatencyMs, 500);
+  assert.equal(snap.rateLimitErrors, 1);
+
+  now = 5000;
+  pool.maybeAdjust(now);
+  assert.equal(pool.limit, 6, 'isolated slow site and single 429 must not block recovery');
+
+  // Systemic failure wave (>25%) reduces concurrency.
+  pool.latencies = [500, 500, 500, 500, 500, 500, 500, 500];
+  pool.totalLatencyMs = 4000;
+  pool.completed = 8;
+  pool.failures = 4;
+  now = 10000;
+  pool.maybeAdjust(now);
+  assert.ok(pool.limit < 6, `expected reduction on systemic failures, got ${pool.limit}`);
+  assert.ok(pool.limit >= 4);
+
+  // Subsequent healthy window recovers automatically.
+  const reduced = pool.limit;
+  pool.latencies = [300, 300, 300, 300, 300, 300];
+  pool.totalLatencyMs = 1800;
+  pool.completed = 6;
+  pool.failures = 0;
+  now = 15000;
+  pool.maybeAdjust(now);
+  assert.ok(pool.limit > reduced, `expected recovery above ${reduced}, got ${pool.limit}`);
 });

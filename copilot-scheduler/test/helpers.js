@@ -319,6 +319,7 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
     async getLastServedByGroup() {
       const map = new Map();
       for (const lease of state.leases.values()) {
+        if (!lease.resources?.executionStartedAt) continue;
         const copilot = state.copilots.get(lease.copilotId);
         const raw = copilot?.completionConditions?.schedulingGroup;
         const group = (typeof raw === 'string' && raw.trim()) ? raw.trim().slice(0, 200) : lease.copilotId;

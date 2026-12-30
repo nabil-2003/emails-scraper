@@ -3,6 +3,13 @@ set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
 
+if [ -f .env.resources ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env.resources
+    set +a
+fi
+
 echo "=== STARTING EXISTING SERVICES ==="
 
 docker compose start \

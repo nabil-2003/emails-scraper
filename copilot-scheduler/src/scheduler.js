@@ -21,10 +21,14 @@ function pickFairEligible(eligible, groupById, occupiedGroups, { lastServedAtByG
     }
     for (const entry of eligible) {
       const group = groupById.get(entry.copilotId);
-      const foreignWaiting = [...waitingGroups].some((item) => item !== group);
-      if (foreignWaiting && entry.copilot?.status === 'paused' &&
-          YIELDING_PAUSE_REASONS.has(entry.copilot?.pauseReason)) {
-        yielded.add(group);
+      if (entry.copilot?.status === 'paused' && YIELDING_PAUSE_REASONS.has(entry.copilot?.pauseReason)) {
+        const groupServed = lastServedAtByGroup.get(group) || 0;
+        const foreignDue = [...waitingGroups].some((other) => {
+          if (other === group) return false;
+          const otherServed = lastServedAtByGroup.get(other) || 0;
+          return otherServed <= groupServed;
+        });
+        if (foreignDue) yielded.add(group);
       }
     }
   }

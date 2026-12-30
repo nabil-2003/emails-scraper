@@ -770,6 +770,7 @@ class CopilotSchedulerRepository {
               MAX(GREATEST(l.acquired_at, COALESCE(l.released_at, l.acquired_at))) AS last_served_at
        FROM ${SCHEMA}.scheduling_leases l
        JOIN ${SCHEMA}.copilots c ON c.copilot_id = l.copilot_id
+       WHERE l.resources ? 'executionStartedAt'
        GROUP BY 1`
     );
     const map = new Map();

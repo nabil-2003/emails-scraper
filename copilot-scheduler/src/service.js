@@ -321,11 +321,37 @@ function createService({
       return;
     }
 
+    async function workerMayStillBeOwned() {
+      const coverageStage = await repository.getStage(copilot.copilotId, 'coverage');
+      if (['completed', 'completed_with_anomalies'].includes(coverageStage?.status)) return false;
+      const planId = (await repository.getStage(copilot.copilotId, 'search_plan'))?.externalId || null;
+      if (!planId && !coverageStage?.externalId) return false;
+      try {
+        const worker = await clients.mapsWorker.status();
+        return Boolean(worker && (worker.active || worker.planId));
+      } catch {
+        // Cannot verify M04 is idle; keep slot quarantined in releasing state.
+        return true;
+      }
+    }
+
     if (result.status === 'failed') {
       const error = result.error || {
         code: result.code || 'STAGE_FAILED',
         message: result.message || `Stage ${result.stage || 'pipeline'} failed`
       };
+      if (await workerMayStillBeOwned()) {
+        await repository.markLeaseReleasing({
+          leaseId: lease.leaseId,
+          ownerId,
+          reason: `stage_failed_worker_release:${result.stage || 'unknown'}`,
+          patch: { lastError: error, retryAfter: null },
+          details: { stage: result.stage || null, error },
+          now: clock.now()
+        });
+        summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId, state: 'releasing', result: 'waiting_for_worker_release' });
+        return;
+      }
       await repository.finalizeLease({
         leaseId: lease.leaseId,
         state: 'released',
@@ -361,6 +387,18 @@ function createService({
         stage: result.stage || null,
         details: result.details || {}
       };
+      if (await workerMayStillBeOwned()) {
+        await repository.markLeaseReleasing({
+          leaseId: lease.leaseId,
+          ownerId,
+          reason: `stage_blocked_worker_release:${blockingReason.code}`,
+          patch: { blockingReason, lastError: { code: blockingReason.code, message: blockingReason.message }, retryAfter: null },
+          details: { stage: result.stage || null, code: blockingReason.code },
+          now: clock.now()
+        });
+        summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId, state: 'releasing', result: 'waiting_for_worker_release' });
+        return;
+      }
       await repository.finalizeLease({
         leaseId: lease.leaseId,
         state: 'released',
@@ -389,13 +427,26 @@ function createService({
     }
 
     if (result.status === 'retry') {
+      const failureNow = clock.now();
       const nextAttemptAt = result.retry?.nextAttemptAt
-        ? nowDate(result.retry.nextAttemptAt)
-        : new Date(now.getTime() + config.retryBaseMs);
+        ? new Date(Math.max(nowDate(result.retry.nextAttemptAt).getTime(), failureNow.getTime() + config.retryBaseMs))
+        : new Date(failureNow.getTime() + config.retryBaseMs);
       const error = result.error || {
         code: 'RETRY_SCHEDULED',
         message: result.message || `Stage ${result.stage || 'pipeline'} scheduled for retry`
       };
+      if (await workerMayStillBeOwned()) {
+        await repository.markLeaseReleasing({
+          leaseId: lease.leaseId,
+          ownerId,
+          reason: `stage_retry_worker_release:${result.stage || 'unknown'}`,
+          patch: { retryAfter: nextAttemptAt, lastError: error, blockingReason: null },
+          details: { stage: result.stage || null, nextAttemptAt },
+          now: failureNow
+        });
+        summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId, state: 'releasing', result: 'waiting_for_worker_release' });
+        return;
+      }
       await repository.finalizeLease({
         leaseId: lease.leaseId,
         state: 'released',
@@ -414,7 +465,7 @@ function createService({
         },
         eventType: 'copilot.retrying',
         outboxType: 'copilot.retrying',
-        now
+        now: failureNow
       });
       // Keep the Copilot in the persistent queue so its fairness position is
       // preserved across restarts. The scheduler skips it until retryAfter.

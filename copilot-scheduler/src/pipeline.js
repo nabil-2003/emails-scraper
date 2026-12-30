@@ -206,6 +206,10 @@ function createPipeline({
   async function scheduleStageRetry(copilotId, stage, error, now, {
     exhaustedOutcome = 'failed', checkpointPatch = null
   } = {}) {
+    // Use the actual failure-handling time (not a stale pre-advance snapshot)
+    // so slow downstream calls cannot produce already-expired retry deadlines.
+    const failureNow = nowDate(clock.now() || now);
+    now = failureNow.getTime() >= nowDate(now).getTime() ? failureNow : nowDate(now);
     const classified = classifyError(error);
     const serialized = classified.details;
     const existingStage = await repository.getStage(copilotId, stage);
@@ -2187,7 +2191,21 @@ function createPipeline({
       return { status: 'pending', reason: 'worker_release_unconfirmed' };
     }
 
-    const target = copilot.cancelRequested ? 'cancelled' : 'paused';
+    const releaseReason = lease.releaseReason || '';
+    const isFailedRelease = releaseReason.startsWith('stage_failed_worker_release:');
+    const isBlockedRelease = releaseReason.startsWith('stage_blocked_worker_release:');
+    const isRetryRelease = releaseReason.startsWith('stage_retry_worker_release:');
+    const target = copilot.cancelRequested
+      ? 'cancelled'
+      : copilot.userPaused
+        ? 'paused'
+        : isFailedRelease
+          ? 'failed'
+          : isBlockedRelease
+            ? 'blocked'
+            : isRetryRelease
+              ? 'retrying'
+              : 'paused';
     const userPaused = Boolean(copilot.userPaused);
     const reason = userPaused
       ? 'user_pause'
@@ -2199,8 +2217,10 @@ function createPipeline({
       state: 'released',
       copilotStatus: target,
       reason,
-      completionReason: target === 'cancelled' ? 'cancelled_by_request' : null,
-      enqueue: target === 'paused' && !userPaused,
+      completionReason: target === 'cancelled'
+        ? 'cancelled_by_request'
+        : (target === 'failed' ? 'stage_failed' : null),
+      enqueue: (target === 'paused' && !userPaused) || target === 'retrying',
       patch: {
         userPaused,
         pauseReason: target === 'paused' ? reason : null
@@ -2212,8 +2232,18 @@ function createPipeline({
         coverageId,
         cooperativePauseState: state
       },
-      eventType: target === 'cancelled' ? 'copilot.cancelled' : 'copilot.paused',
-      outboxType: 'copilot.schedule',
+      eventType: target === 'cancelled'
+        ? 'copilot.cancelled'
+        : target === 'failed'
+          ? 'copilot.failed'
+          : target === 'blocked'
+            ? 'copilot.blocked'
+            : target === 'retrying'
+              ? 'copilot.retrying'
+              : 'copilot.paused',
+      outboxType: target === 'failed' || target === 'blocked' || target === 'retrying'
+        ? `copilot.${target}`
+        : 'copilot.schedule',
       now
     });
     await repository.setCheckpoint(copilot.copilotId, pauseKey, {

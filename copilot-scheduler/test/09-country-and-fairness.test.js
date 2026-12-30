@@ -101,10 +101,11 @@ test('a parent with many children cannot starve a parent with fewer children acr
     completionConditions: { schedulingGroup: 'group-solo' }
   });
 
-  // First turn goes to group-many (manyA).
+  // First turn goes to group-many (manyA) and actually starts discovery execution.
   await service.scheduler.tick(at(clock));
   const first = await repository.getActiveLeaseForCopilot(manyA.copilotId);
   assert.ok(first);
+  await repository.markLeaseExecutionStarted({ leaseId: first.leaseId, quantumMs: 600000, now: at(clock) });
 
   // Even after a normal completion (no quantum_expired), group-solo must run next.
   clock.advance(60000);
@@ -114,6 +115,7 @@ test('a parent with many children cannot starve a parent with fewer children acr
   await service.scheduler.tick(at(clock));
   const second = await repository.getActiveLeaseForCopilot(solo.copilotId);
   assert.ok(second, 'group-solo must not be starved by remaining children of group-many');
+  await repository.markLeaseExecutionStarted({ leaseId: second.leaseId, quantumMs: 600000, now: at(clock) });
 
   // After group-solo finishes, group-many's next sibling (manyB) gets the turn in FIFO order.
   clock.advance(60000);

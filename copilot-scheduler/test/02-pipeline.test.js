@@ -387,9 +387,11 @@ test('retryable stage failures use persisted exponential backoff and fail only a
   assert.ok(calls.some((call) => call.name === 'mapsWorker.start'));
   assert.equal(detail.stages.find((stage) => stage.stage === 'coverage').status, 'running');
 
-  // The next failure exhausts the configured attempts and fails the Copilot.
+  // The next failure exhausts the configured attempts and fails the Copilot
+  // after cooperative Maps Worker release completes.
   clientState.coverage.status = 'failed';
   await service.tick({ now: now(clock), reason: 'test' });
+  await service.tick({ now: now(clock), reason: 'confirm-release' });
   await service.enrich({ now: now(clock) });
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'failed');

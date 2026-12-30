@@ -165,6 +165,14 @@ jobs:
           # 7. Install Node.js dependencies cleanly.
           npm ci </dev/null
 
+          # 7b. Profile effective target hardware capacity and generate .env.resources (no secrets).
+          node "$TARGET_DIR/scripts/resource-profiler.js" --out "$TARGET_DIR/.env.resources" </dev/null
+          test -s "$TARGET_DIR/.env.resources"
+          set -a
+          # shellcheck disable=SC1090
+          source "$TARGET_DIR/.env.resources"
+          set +a
+
           # 8. Start PostgreSQL and RabbitMQ first and verify health.
           docker compose config --quiet </dev/null
           docker compose up -d --wait --wait-timeout 120 postgres rabbitmq </dev/null
