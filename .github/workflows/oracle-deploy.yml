@@ -185,6 +185,71 @@ jobs:
           DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:email-copilot </dev/null
           unset HOST_DATABASE_URL
 
+          # 9b. Reset operational test data ONLY in the dedicated Oracle E2E test environment.
+          # Preserves volumes, GeoNames cache (outside these 7 schemas), schema_migrations, and .env.
+          DEPLOY_ENV="oracle-e2e-test"
+          E2E_RESET_ALLOWED="true"
+          test "$DEPLOY_ENV" = "oracle-e2e-test"
+          test "$E2E_RESET_ALLOWED" = "true"
+          test "$TARGET_DIR" = "/home/opc/emails-scraper"
+          echo "Resetting operational tables (excluding schema_migrations) and purging RabbitMQ queues for clean E2E..."
+          docker compose exec -T postgres psql -U geographic -d geographic_discovery -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            stmt text;
+            tbl record;
+            cnt bigint;
+          BEGIN
+            SELECT string_agg(format('%I.%I', schemaname, tablename), ', ')
+              INTO stmt
+              FROM pg_tables
+             WHERE schemaname IN (
+               'search_planner',
+               'maps_worker',
+               'coverage_engine',
+               'deduplication',
+               'email_extractor',
+               'copilot_scheduler',
+               'email_copilot'
+             )
+               AND tablename <> 'schema_migrations'
+               AND tablename NOT LIKE '%_migrations';
+
+            IF stmt IS NOT NULL THEN
+              EXECUTE 'TRUNCATE TABLE ' || stmt || ' RESTART IDENTITY CASCADE';
+            END IF;
+
+            FOR tbl IN
+              SELECT schemaname, tablename
+                FROM pg_tables
+               WHERE schemaname IN (
+                 'search_planner',
+                 'maps_worker',
+                 'coverage_engine',
+                 'deduplication',
+                 'email_extractor',
+                 'copilot_scheduler',
+                 'email_copilot'
+               )
+                 AND tablename <> 'schema_migrations'
+                 AND tablename NOT LIKE '%_migrations'
+               ORDER BY schemaname, tablename
+            LOOP
+              EXECUTE format('SELECT COUNT(*) FROM %I.%I', tbl.schemaname, tbl.tablename) INTO cnt;
+              IF cnt <> 0 THEN
+                RAISE EXCEPTION 'Operational table %.% is not empty after reset (count=%)', tbl.schemaname, tbl.tablename, cnt;
+              END IF;
+            END LOOP;
+          END $$;
+          SQL
+          while IFS= read -r qname; do
+            [ -n "$qname" ] || continue
+            docker compose exec -T rabbitmq rabbitmqctl -q purge_queue "$qname" </dev/null
+          done < <(docker compose exec -T rabbitmq rabbitmqctl -q list_queues name </dev/null)
+          remaining_msgs="$(docker compose exec -T rabbitmq rabbitmqctl -q list_queues messages </dev/null | awk '{s+=$1} END {print s+0}')"
+          test "$remaining_msgs" -eq 0 || { echo "RabbitMQ queues still contain $remaining_msgs messages after purge." >&2; exit 1; }
+          echo "Verified operational tables and RabbitMQ queues are empty."
+
           # 10. Build and start application services with Docker M09 disabled so it cannot contact the real backend.
           app_services='geographic-discovery search-planner maps-worker coverage-engine deduplication email-extractor copilot-scheduler email-copilot'
           docker compose build $app_services </dev/null
