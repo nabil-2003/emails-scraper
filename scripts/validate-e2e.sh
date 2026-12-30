@@ -14,6 +14,35 @@ docker compose start \
 export TEST_RABBIT_USER="$(docker compose exec -T rabbitmq printenv RABBITMQ_DEFAULT_USER)"
 export TEST_RABBIT_PASS="$(docker compose exec -T rabbitmq printenv RABBITMQ_DEFAULT_PASS)"
 
+TEST_PG_USER="$(docker compose exec -T postgres printenv POSTGRES_USER)"
+TEST_PG_PASS="$(docker compose exec -T postgres printenv POSTGRES_PASSWORD)"
+TEST_PG_DB="$(docker compose exec -T postgres printenv POSTGRES_DB)"
+TEST_PG_PORT="$(docker compose port postgres 5432 | awk -F: 'NR==1 { print $NF }')"
+if [ -z "$TEST_PG_USER" ] || [ -z "$TEST_PG_PASS" ] || [ -z "$TEST_PG_DB" ] || [ -z "$TEST_PG_PORT" ]; then
+    echo "Failed to resolve PostgreSQL connection settings from Compose postgres service." >&2
+    exit 1
+fi
+export TEST_PG_USER TEST_PG_PASS TEST_PG_DB TEST_PG_PORT
+
+# Verify host-based PostgreSQL authentication before starting M08/M09.
+if ! node --input-type=commonjs -e '
+const { Pool } = require("pg");
+const u = encodeURIComponent(process.env.TEST_PG_USER);
+const p = encodeURIComponent(process.env.TEST_PG_PASS);
+const d = encodeURIComponent(process.env.TEST_PG_DB);
+const port = process.env.TEST_PG_PORT;
+const pool = new Pool({ connectionString: `postgres://${u}:${p}@127.0.0.1:${port}/${d}` });
+pool.query("SELECT 1")
+  .then(() => pool.end())
+  .catch(async (err) => {
+    console.error(`E2E PostgreSQL authentication check failed (code=${err.code || "unknown"}): ${err.message}`);
+    await pool.end().catch(() => {});
+    process.exit(1);
+  });
+'; then
+    exit 1
+fi
+
 node <<'NODE'
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -27,8 +56,14 @@ const {
 const sleep = ms =>
   new Promise(resolve => setTimeout(resolve, ms));
 
-const dbUrl =
-  'postgres://geographic:geographic@127.0.0.1:5433/geographic_discovery';
+const pgUser = encodeURIComponent(process.env.TEST_PG_USER || '');
+const pgPass = encodeURIComponent(process.env.TEST_PG_PASS || '');
+const pgDb = encodeURIComponent(process.env.TEST_PG_DB || '');
+const pgPort = process.env.TEST_PG_PORT || '';
+if (!pgUser || !pgPass || !pgDb || !pgPort) {
+  throw new Error('Missing dynamically resolved PostgreSQL environment configuration.');
+}
+const dbUrl = `postgres://${pgUser}:${pgPass}@127.0.0.1:${pgPort}/${pgDb}`;
 
 const db = new Pool({ connectionString: dbUrl });
 
