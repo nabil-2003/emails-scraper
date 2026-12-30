@@ -1224,7 +1224,7 @@ class EmailExtractorRepository {
     );
   }
 
-  async getJobQualityInputs(jobId, emailIds = null) {
+  async getJobQualityInputs(jobId, emailIds = null, { limit = 500, offset = 0 } = {}) {
     const result = await this.pool.query(
       `SELECT o.email_id, o.website_id, o.source_url, o.page_kind, o.extraction_method,
               o.website_task_id, o.page_task_id, wt.businesses,
@@ -1240,10 +1240,28 @@ class EmailExtractorRepository {
        LEFT JOIN ${SCHEMA}.page_tasks pt ON pt.page_task_id = o.page_task_id
        LEFT JOIN ${SCHEMA}.business_emails be
          ON be.email_id = o.email_id AND be.website_id = o.website_id
+       WHERE o.job_id = $1 AND ($2::uuid[] IS NULL OR o.email_id = ANY($2::uuid[]))
+       ORDER BY o.observation_id, be.business_id NULLS FIRST
+       LIMIT $3 OFFSET $4`,
+      [jobId, emailIds, limit, offset]
+    );
+    return result.rows;
+  }
+
+  async getJobQualityCounts(jobId, emailIds = null) {
+    const result = await this.pool.query(
+      `SELECT COUNT(DISTINCT o.email_id)::int AS emails,
+              COUNT(DISTINCT (o.website_id, o.email_id))::int AS website_emails,
+              COUNT(DISTINCT (be.business_id, o.email_id)) FILTER (WHERE be.business_id IS NOT NULL)::int AS business_emails
+       FROM ${SCHEMA}.email_observations o
+       LEFT JOIN ${SCHEMA}.business_emails be
+         ON be.email_id = o.email_id AND be.website_id = o.website_id
        WHERE o.job_id = $1 AND ($2::uuid[] IS NULL OR o.email_id = ANY($2::uuid[]))`,
       [jobId, emailIds]
     );
-    return result.rows;
+    return { emails: result.rows[0].emails,
+      websiteEmails: result.rows[0].website_emails,
+      businessEmails: result.rows[0].business_emails };
   }
 
   async updateEmailValidation(emailId, result, { jobId = null, retrySeconds = 300 } = {}) {

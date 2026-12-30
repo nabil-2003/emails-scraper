@@ -155,10 +155,14 @@ function createService({
         eventType: 'copilot.completed', now });
       await repository.removeFromQueue(copilot.copilotId);
     } else if (result.status === 'retry') {
+      const failureNow = clock.now();
+      const retryAfter = new Date(Math.max(
+        result.retry?.nextAttemptAt ? nowDate(result.retry.nextAttemptAt).getTime() : 0,
+        failureNow.getTime() + config.retryBaseMs
+      ));
       await repository.transitionCopilot(copilot.copilotId, 'retrying', {
-        reason: 'enrichment_retry', patch: { retryAfter: result.retry?.nextAttemptAt ||
-          new Date(now.getTime() + config.retryBaseMs), lastError: result.error || null },
-        eventType: 'copilot.retrying', now });
+        reason: 'enrichment_retry', patch: { retryAfter, lastError: result.error || null },
+        eventType: 'copilot.retrying', now: failureNow });
     } else if (['failed', 'blocked'].includes(result.status)) {
       await repository.transitionCopilot(copilot.copilotId, result.status, {
         reason: result.code || result.error?.code || 'enrichment_failed',
@@ -190,6 +194,31 @@ function createService({
     if (!copilot) return;
 
     if (lease.state === 'releasing') {
+      const shared = repository.getDependencyBackoff &&
+        await repository.getDependencyBackoff('email-extractor');
+      const activeExtraction = shared &&
+        await repository.hasActiveExternalJob(lease.copilotId, 'extraction');
+      if (shared && activeExtraction) {
+        const due = new Date(shared.next_probe_at).getTime() <= now.getTime();
+        const claimed = due && await repository.claimDependencyProbe('email-extractor', now,
+          config.requestTimeoutMs || 30000);
+        if (!claimed) {
+          summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId,
+            state: 'releasing', result: 'dependency_backoff', nextAttemptAt: shared.next_probe_at });
+          return;
+        }
+        try {
+          await resolvedClients.extractor.health();
+          await repository.clearDependencyBackoff('email-extractor');
+        } catch (error) {
+          const nextProbeAt = new Date(clock.now().getTime() + config.retryMaxDelayMs);
+          await repository.deferDependency('email-extractor', nextProbeAt,
+            { code: error.code, message: error.message }, clock.now());
+          summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId,
+            state: 'releasing', result: 'dependency_backoff', nextAttemptAt: nextProbeAt });
+          return;
+        }
+      }
       try {
         const result = await pipeline.handleReleasing(copilot, lease, now);
         summary.leases.push({
@@ -207,6 +236,12 @@ function createService({
           await repository.incrementCounter('leases_released', 1, { now });
         }
       } catch (error) {
+        if (error instanceof DependencyError && error.service === 'email-extractor' &&
+            error.retryable && [408, 429, 502, 503, 504].includes(Number(error.httpStatusCode))) {
+          const nextProbeAt = new Date(clock.now().getTime() + config.retryMaxDelayMs);
+          await repository.deferDependency('email-extractor', nextProbeAt,
+            { code: error.code, message: error.message }, clock.now());
+        }
         stats.lastError = error?.message || String(error);
         logger?.warn?.({ err: error, leaseId: lease.leaseId, copilotId: lease.copilotId },
           'Cooperative release is not complete yet');

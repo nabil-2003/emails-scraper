@@ -39,6 +39,7 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
     externalJobs: new Map(),
     nextExternalJobId: 1,
     checkpoints: new Map(),
+    dependencyBackoff: new Map(),
     retries: new Map(),
     blocking: [],
     nextBlockingId: 1,
@@ -712,6 +713,10 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
         .sort((a, b) => b.externalJobId - a.externalJobId);
       return { total: items.length, items: clone(items.slice(offset, offset + limit)) };
     },
+    async hasActiveExternalJob(copilotId, stage) {
+      return enumerate(state.externalJobs.values()).some(job => job.copilotId === copilotId &&
+        job.stage === stage && ['requested', 'ambiguous', 'running', 'paused', 'queued', 'pending'].includes(job.status));
+    },
 
     async countNonTerminalExternalJobs(copilotId) {
       return enumerate(state.externalJobs.values()).filter((job) =>
@@ -737,6 +742,23 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       const row = state.checkpoints.get(checkpointKey(copilotId, key));
       return row ? clone(row) : null;
     },
+    async getDependencyBackoff(service) { return clone(state.dependencyBackoff.get(service) || null); },
+    async deferDependency(service, nextProbeAt, error, now) {
+      const previous = state.dependencyBackoff.get(service);
+      const row = { service, next_probe_at: new Date(Math.max(new Date(nextProbeAt).getTime(),
+        previous ? new Date(previous.next_probe_at).getTime() : 0)),
+      probe_until: null, last_error: clone(error), updated_at: nowDate(now) };
+      state.dependencyBackoff.set(service, row);
+      return clone(row);
+    },
+    async claimDependencyProbe(service, now, probeMs) {
+      const row = state.dependencyBackoff.get(service);
+      const at = nowDate(now);
+      if (!row || new Date(row.next_probe_at) > at || (row.probe_until && new Date(row.probe_until) > at)) return null;
+      row.probe_until = new Date(at.getTime() + probeMs);
+      return clone(row);
+    },
+    async clearDependencyBackoff(service) { state.dependencyBackoff.delete(service); },
 
     async getCheckpoints(copilotId) {
       return enumerate(state.checkpoints.values()).filter((row) => row.copilotId === copilotId).map(clone);

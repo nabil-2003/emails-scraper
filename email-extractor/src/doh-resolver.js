@@ -330,6 +330,7 @@ class DohResolver {
     this.systemLookup = systemLookup;
     this.providers = resolveProviders(this.config);
     this.cache = new Map();
+    this.cacheAccesses = 0;
     this.inFlight = new Map();
     this.dispatchers = new Map();
     this.metrics = {
@@ -346,6 +347,12 @@ class DohResolver {
   }
 
   async query(hostname, type) {
+    if (++this.cacheAccesses % 256 === 0) {
+      const now = this.clock();
+      for (const [key, entry] of this.cache) {
+        if (entry.expires <= now) this.cache.delete(key);
+      }
+    }
     const host = normalizeHost(hostname);
     const key = `${type}:${host}`;
     const cached = this.cache.get(key);

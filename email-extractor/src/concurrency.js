@@ -157,6 +157,7 @@ class AdaptiveSemaphore {
     let reason = 'steady';
 
     const resourcePressure = load.cpuRatio > 0.9 || load.memoryRatio > 0.92 ||
+      Number(load.heapRatio || 0) > 0.85 ||
       Boolean(load.activeSwapPressure) || Number(load.ioPressureSomeAvg10 || 0) > 60;
     const systemicFailures = failureRate > 0.25 || rateLimitRate > 0.25;
     const systemicLatency = medianLatency > load.latencyBudgetMs;
@@ -167,6 +168,7 @@ class AdaptiveSemaphore {
         ? 'resource_pressure'
         : (systemicFailures ? 'systemic_failures' : 'systemic_latency');
     } else if (load.cpuRatio < 0.7 && load.memoryRatio < 0.85 &&
+               Number(load.heapRatio || 0) < 0.7 &&
                !load.activeSwapPressure && Number(load.ioPressureSomeAvg10 || 0) < 35 &&
                failureRate < 0.05 &&
                rateLimitRate <= 0.1 && medianLatency < load.latencyBudgetMs * 0.6) {
@@ -281,6 +283,7 @@ function samplePsiSomeAvg10(resource) {
 
 function defaultLoadProvider() {
   const os = require('node:os');
+  const v8 = require('node:v8');
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   let memoryRatio = totalMem > 0 ? (totalMem - freeMem) / totalMem : 0;
@@ -303,9 +306,16 @@ function defaultLoadProvider() {
   const cpuRatio = sampleCpuUtilization();
   const activeSwapPressure = sampleActiveSwap();
   const ioPressureSomeAvg10 = samplePsiSomeAvg10('io');
+  const processMemory = process.memoryUsage();
+  const heapLimit = v8.getHeapStatistics().heap_size_limit;
   return {
     cpuRatio: cpuRatio === null ? 0 : cpuRatio,
     memoryRatio,
+    heapRatio: heapLimit > 0 ? processMemory.heapUsed / heapLimit : 0,
+    heapUsedBytes: processMemory.heapUsed,
+    heapLimitBytes: heapLimit,
+    rssBytes: processMemory.rss,
+    externalBytes: processMemory.external,
     activeSwapPressure,
     ioPressureSomeAvg10,
     latencyBudgetMs: 10000
@@ -320,15 +330,26 @@ class DomainScheduler {
     this.clock = clock;
     this.domains = new Map();
     this.rateLimited = 0;
+    this.accesses = 0;
   }
 
   state(hostname) {
+    if (++this.accesses % 256 === 0) this.prune();
     let state = this.domains.get(hostname);
     if (!state) {
-      state = { active: 0, nextAllowedAt: 0, backoffLevel: 0 };
+      state = { active: 0, nextAllowedAt: 0, backoffLevel: 0, lastUsedAt: this.clock() };
       this.domains.set(hostname, state);
     }
+    state.lastUsedAt = this.clock();
     return state;
+  }
+
+  prune() {
+    const now = this.clock();
+    for (const [host, state] of this.domains) {
+      if (state.active === 0 && state.nextAllowedAt <= now &&
+          now - state.lastUsedAt > 60000) this.domains.delete(host);
+    }
   }
 
   tryAcquire(hostname) {
@@ -361,11 +382,12 @@ class DomainScheduler {
       const state = this.state(key);
       const now = this.clock();
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, Math.min(pollMs, Math.max(10, state.nextAllowedAt - now || pollMs)));
         const finish = () => {
           clearTimeout(timer);
+          signal?.removeEventListener('abort', finish);
           resolve();
         };
+        const timer = setTimeout(finish, Math.min(pollMs, Math.max(10, state.nextAllowedAt - now || pollMs)));
         signal?.addEventListener('abort', finish, { once: true });
       });
     }

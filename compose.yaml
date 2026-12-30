@@ -1,5 +1,6 @@
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: geographic_discovery
@@ -16,6 +17,7 @@ services:
       - "5433:5432"
 
   geographic-discovery:
+    restart: unless-stopped
     build: .
     environment:
       PORT: 3001
@@ -45,6 +47,7 @@ services:
       - "3001:3001"
 
   search-planner:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: search-planner/Dockerfile
@@ -67,6 +70,7 @@ services:
       - "3003:3003"
 
   maps-worker:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: maps-worker/Dockerfile
@@ -111,6 +115,7 @@ services:
       - "3004:3004"
 
   coverage-engine:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: coverage-engine/Dockerfile
@@ -138,6 +143,7 @@ services:
       - "3005:3005"
 
   deduplication:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: deduplication/Dockerfile
@@ -166,10 +172,12 @@ services:
       - "3006:3006"
 
   email-extractor:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: email-extractor/Dockerfile
     environment:
+      NODE_OPTIONS: ${EXTRACTOR_NODE_OPTIONS:---dns-result-order=ipv4first}
       EXTRACTOR_HOST: 0.0.0.0
       EXTRACTOR_PORT: 3007
       EXTRACTOR_WORKER_ID: ${EXTRACTOR_WORKER_ID:-email-extractor-1}
@@ -229,6 +237,7 @@ services:
       - "3007:3007"
 
   rabbitmq:
+    restart: unless-stopped
     image: rabbitmq:4-management-alpine
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-copilot}
@@ -245,6 +254,7 @@ services:
       - "15673:15672"
 
   copilot-scheduler:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: copilot-scheduler/Dockerfile
@@ -305,6 +315,7 @@ services:
       - "3008:3008"
 
   email-copilot:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: email-copilot/Dockerfile

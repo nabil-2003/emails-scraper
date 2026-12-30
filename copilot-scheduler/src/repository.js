@@ -1578,6 +1578,14 @@ class CopilotSchedulerRepository {
     return { total: count.rows[0].total, items: rows.rows.map(externalJobToJson) };
   }
 
+  async hasActiveExternalJob(copilotId, stage) {
+    const result = await this.pool.query(
+      `SELECT 1 FROM ${SCHEMA}.external_jobs WHERE copilot_id = $1 AND stage = $2
+         AND status IN ('requested', 'ambiguous', 'running', 'paused', 'queued', 'pending') LIMIT 1`,
+      [copilotId, stage]);
+    return result.rowCount > 0;
+  }
+
   async countNonTerminalExternalJobs(copilotId) {
     const result = await this.pool.query(
       `SELECT COUNT(*)::int AS total FROM ${SCHEMA}.external_jobs
@@ -1608,6 +1616,38 @@ class CopilotSchedulerRepository {
       [copilotId, checkpointKey]
     );
     return checkpointToJson(result.rows[0]);
+  }
+
+  async getDependencyBackoff(service) {
+    const result = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.dependency_backoff WHERE service = $1`, [service]);
+    return result.rows[0] || null;
+  }
+
+  async deferDependency(service, nextProbeAt, error, now) {
+    const result = await this.pool.query(
+      `INSERT INTO ${SCHEMA}.dependency_backoff
+         (service, next_probe_at, last_error, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4)
+       ON CONFLICT (service) DO UPDATE SET
+         next_probe_at = GREATEST(${SCHEMA}.dependency_backoff.next_probe_at, EXCLUDED.next_probe_at),
+         probe_until = NULL, last_error = EXCLUDED.last_error, updated_at = EXCLUDED.updated_at
+       RETURNING *`, [service, nextProbeAt, JSON.stringify(error || {}), now]);
+    return result.rows[0];
+  }
+
+  async claimDependencyProbe(service, now, probeMs) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.dependency_backoff SET
+         probe_until = $2::timestamptz + ($3 * INTERVAL '1 millisecond'), updated_at = $2
+       WHERE service = $1 AND next_probe_at <= $2
+         AND (probe_until IS NULL OR probe_until <= $2)
+       RETURNING *`, [service, now, probeMs]);
+    return result.rows[0] || null;
+  }
+
+  async clearDependencyBackoff(service) {
+    await this.pool.query(`DELETE FROM ${SCHEMA}.dependency_backoff WHERE service = $1`, [service]);
   }
 
   async getCheckpoints(copilotId) {

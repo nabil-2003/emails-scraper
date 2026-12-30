@@ -248,6 +248,12 @@ function createPipeline({
       error: serialized,
       now
     });
+    if (stage === 'extraction' && repository.getDependencyBackoff) {
+      const shared = await repository.getDependencyBackoff('email-extractor');
+      if (shared && toDate(shared.next_probe_at) > toDate(retry.nextAttemptAt)) {
+        retry.nextAttemptAt = toDate(shared.next_probe_at);
+      }
+    }
     if (retry.status === 'exhausted') {
       if (exhaustedOutcome === 'completed_with_anomalies') {
         await repository.updateStage(copilotId, stage, {
@@ -395,10 +401,43 @@ function createPipeline({
   async function runStage(copilotId, stage, now, fn) {
     try {
       await assertWorkAllowed(copilotId);
+      if (stage === 'extraction' && repository.getDependencyBackoff) {
+        const backoff = await repository.getDependencyBackoff('email-extractor');
+        if (backoff) {
+          const retryAt = toDate(backoff.next_probe_at);
+          const claimed = retryAt <= now && await repository.claimDependencyProbe('email-extractor', now,
+            config.requestTimeoutMs || 30000);
+          if (!claimed) {
+            const current = await repository.getDependencyBackoff('email-extractor');
+            const nextAttemptAt = new Date(Math.max(retryAt.getTime(),
+              current?.probe_until ? toDate(current.probe_until).getTime() : 0));
+            return { status: 'retry', stage, retry: { nextAttemptAt },
+              error: { code: 'SHARED_DEPENDENCY_BACKOFF', service: 'email-extractor' } };
+          }
+          try {
+            await clients.extractor.health();
+            await repository.clearDependencyBackoff('email-extractor');
+            logger?.info?.({ service: 'email-extractor' }, 'Shared dependency recovered');
+          } catch (probeError) {
+            const nextAttemptAt = new Date(nowDate(clock.now()).getTime() + config.retryMaxDelayMs);
+            await repository.deferDependency('email-extractor', nextAttemptAt,
+              serializeError(probeError), clock.now());
+            return { status: 'retry', stage, retry: { nextAttemptAt },
+              error: serializeError(probeError) };
+          }
+        }
+      }
       return await fn();
     } catch (error) {
       if (error.code === 'COPILOT_PAUSED') return { status: 'paused' };
       const classified = classifyError(error);
+      if (stage === 'extraction' && error instanceof DependencyError &&
+          error.service === 'email-extractor' && classified.retryable &&
+          [408, 429, 502, 503, 504].includes(Number(error.httpStatusCode))) {
+        const nextAttemptAt = new Date(nowDate(clock.now()).getTime() + config.retryMaxDelayMs);
+        await repository.deferDependency('email-extractor', nextAttemptAt,
+          serializeError(error), clock.now());
+      }
       logger?.warn?.({ copilotId, stage, err: error, classified }, 'Pipeline stage failed');
       if (classified.retryable) {
         return scheduleStageRetry(copilotId, stage, error, now);

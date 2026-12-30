@@ -1461,13 +1461,15 @@ class ExtractionService {
   }
 
   async recomputeJobQuality(jobId, emailIds = null) {
-    const rows = await this.repository.getJobQualityInputs(jobId, emailIds);
-    const emailBest = new Map();
-    const websiteBest = new Map();
-    const businessBest = new Map();
-    const pageCache = new Map();
-
-    for (const row of rows) {
+    const pageSize = 500;
+    let processed = 0;
+    for (let offset = 0;; offset += pageSize) {
+      const rows = await this.repository.getJobQualityInputs(jobId, emailIds, { limit: pageSize, offset });
+      const emailBest = new Map();
+      const websiteBest = new Map();
+      const businessBest = new Map();
+      const pageCache = new Map();
+      for (const row of rows) {
       const pageKey = `${row.page_task_id || row.source_url}|${row.page_kind || ''}`;
       let page = pageCache.get(pageKey);
       if (!page) {
@@ -1531,24 +1533,23 @@ class ExtractionService {
           associationScore: Math.max(businessBest.get(businessKey)?.associationScore || 0, Number(row.association_score || 0))
         });
       }
+      }
+      for (const [emailId, score] of emailBest) {
+        await this.repository.updateEmailQualityExact(emailId, score);
+      }
+      for (const item of websiteBest.values()) {
+        await this.repository.updateWebsiteEmailQuality(item.websiteId, item.emailId, item.score);
+      }
+      for (const item of businessBest.values()) {
+        await this.repository.updateBusinessEmailQuality(
+          item.businessId, item.emailId, item.score, item.associationScore
+        );
+      }
+      processed += rows.length;
+      if (rows.length < pageSize) break;
     }
-
-    for (const [emailId, score] of emailBest) {
-      await this.repository.updateEmailQualityExact(emailId, score);
-    }
-    for (const item of websiteBest.values()) {
-      await this.repository.updateWebsiteEmailQuality(item.websiteId, item.emailId, item.score);
-    }
-    for (const item of businessBest.values()) {
-      await this.repository.updateBusinessEmailQuality(
-        item.businessId, item.emailId, item.score, item.associationScore
-      );
-    }
-    return {
-      emails: emailBest.size,
-      websiteEmails: websiteBest.size,
-      businessEmails: businessBest.size
-    };
+    return this.repository.getJobQualityCounts ?
+      this.repository.getJobQualityCounts(jobId, emailIds) : { observations: processed };
   }
 
   async finalizeJob(jobId, control) {

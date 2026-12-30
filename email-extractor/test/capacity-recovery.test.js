@@ -6,6 +6,70 @@ const { AdaptiveSemaphore, DomainScheduler, Semaphore } = require('../src/concur
 const { replenishWebsites } = require('../src/website-workers');
 const { ExtractionService } = require('../src/service');
 
+test('domain polling removes abort listeners and expires idle domain state', async () => {
+  let now = 1000;
+  const scheduler = new DomainScheduler({ maxConcurrentPerDomain: 1,
+    minDelayMs: 0, clock: () => now });
+  const held = scheduler.tryAcquire('busy.example');
+  const controller = new AbortController();
+  let listeners = 0;
+  const add = controller.signal.addEventListener.bind(controller.signal);
+  const remove = controller.signal.removeEventListener.bind(controller.signal);
+  controller.signal.addEventListener = (...args) => { listeners++; return add(...args); };
+  controller.signal.removeEventListener = (...args) => { listeners--; return remove(...args); };
+  const waiting = scheduler.acquire('busy.example', { signal: controller.signal, pollMs: 10 });
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.ok(listeners <= 1, 'polling must not retain previous abort listeners');
+  controller.abort();
+  await waiting;
+  assert.equal(listeners, 0);
+  held();
+  now += 61000;
+  scheduler.prune();
+  assert.equal(scheduler.snapshot().domains, 0);
+});
+
+test('adaptive capacity reacts to V8 heap pressure and recovers', async () => {
+  let now = 0;
+  const load = { cpuRatio: 0.2, memoryRatio: 0.4, heapRatio: 0.9, latencyBudgetMs: 10000 };
+  const pool = new AdaptiveSemaphore({ max: 8, min: 2, intervalMs: 1,
+    clock: () => now, loadProvider: () => load });
+  for (let i = 0; i < 4; i++) { now += 2; await pool.run(async () => {}); }
+  assert.ok(pool.semaphore.max < 8);
+  const reduced = pool.semaphore.max;
+  load.heapRatio = 0.3;
+  for (let i = 0; i < 4; i++) { now += 2; await pool.run(async () => {}); }
+  assert.ok(pool.semaphore.max > reduced);
+});
+
+test('quality recomputation processes large jobs in bounded pages across lifecycles', async () => {
+  const service = Object.create(ExtractionService.prototype);
+  let maximumPage = 0;
+  let updates = 0;
+  service.repository = {
+    async getJobQualityInputs(_jobId, _ids, { limit, offset }) {
+      maximumPage = Math.max(maximumPage, limit);
+      return Array.from({ length: Math.max(0, Math.min(limit, 1200 - offset)) }, (_, i) => ({
+        email_id: `email-${offset + i}`, website_id: 'website', source_url: 'https://example.com/contact',
+        normalized_email: `contact${offset + i}@example.com`, local_part: 'contact', domain: 'example.com',
+        registered_domain: 'example.com', role: 'generic', validation_status: 'domain_valid',
+        hostname: 'example.com', website_registered_domain: 'example.com', website_path: '/',
+        extraction_method: 'visible_text'
+      }));
+    },
+    async updateEmailQualityExact() { updates++; },
+    async updateWebsiteEmailQuality() { updates++; },
+    async updateBusinessEmailQuality() { updates++; },
+    async getJobQualityCounts() { return { emails: 1200, websiteEmails: 1200, businessEmails: 0 }; }
+  };
+  for (let job = 0; job < 3; job++) {
+    assert.deepEqual(await service.recomputeJobQuality(`job-${job}`),
+      { emails: 1200, websiteEmails: 1200, businessEmails: 0 });
+  }
+  assert.equal(maximumPage, 500);
+  assert.equal(updates, 7200);
+});
+
 test('domain backoff is reported immediately and does not occupy a waiter', async () => {
   let now = 1_000;
   const scheduler = new DomainScheduler({

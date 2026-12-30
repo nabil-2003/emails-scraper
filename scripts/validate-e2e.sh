@@ -18,6 +18,14 @@ docker compose start \
     maps-worker coverage-engine \
     deduplication email-extractor
 
+if [ -n "${EXTRACTOR_NODE_OPTIONS:-}" ]; then
+    actual_node_options="$(docker compose exec -T email-extractor printenv NODE_OPTIONS)"
+    if [ "$actual_node_options" != "$EXTRACTOR_NODE_OPTIONS" ]; then
+        echo "M07 is not running with the generated resource profile; recreate the container with .env.resources before E2E validation." >&2
+        exit 1
+    fi
+fi
+
 export TEST_RABBIT_USER="$(docker compose exec -T rabbitmq printenv RABBITMQ_DEFAULT_USER)"
 export TEST_RABBIT_PASS="$(docker compose exec -T rabbitmq printenv RABBITMQ_DEFAULT_PASS)"
 
