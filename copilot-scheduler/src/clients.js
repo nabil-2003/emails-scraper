@@ -2,6 +2,12 @@
 
 const { DependencyError, dependencyErrorFromResponse } = require('./errors');
 
+function redactSecrets(value) {
+  return String(value || '')
+    .replace(/Bearer\s+[A-Za-z0-9._\-~+/=]+/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:api[_-]?key|token|password|secret)=)[^&\s]+/gi, '$1[redacted]');
+}
+
 function queryString(params = {}) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -31,10 +37,18 @@ function createClients({ config, fetchImpl = globalThis.fetch, logger = null }) 
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (error) {
-      const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const errorCode = error?.code || error?.cause?.code || null;
+      const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' ||
+        errorCode === 'ETIMEDOUT' || errorCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+        errorCode === 'UND_ERR_BODY_TIMEOUT';
+      const code = timeout ? 'DEPENDENCY_TIMEOUT' : 'DEPENDENCY_UNAVAILABLE';
+      logger?.warn?.({
+        service, method, route: redactSecrets(route), timeoutMs, errorCode, classifiedCode: code,
+        retryable: true, err: redactSecrets(error?.message || String(error))
+      }, 'Downstream service request failed');
       throw new DependencyError(`${service} ${route} request failed: ${error.message}`, {
-        code: timeout ? 'DEPENDENCY_TIMEOUT' : 'DEPENDENCY_UNAVAILABLE',
-        statusCode: 503,
+        code,
+        statusCode: timeout ? 504 : 503,
         service,
         retryable: true,
         cause: error
@@ -192,4 +206,4 @@ function createClients({ config, fetchImpl = globalThis.fetch, logger = null }) 
   return { geographic, planner, mapsWorker, coverage, deduplication, extractor };
 }
 
-module.exports = { createClients, queryString };
+module.exports = { createClients, queryString, redactSecrets };

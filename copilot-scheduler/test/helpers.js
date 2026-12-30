@@ -316,6 +316,36 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
         .map(clone);
     },
 
+    async getLastServedByGroup() {
+      const map = new Map();
+      for (const lease of state.leases.values()) {
+        const copilot = state.copilots.get(lease.copilotId);
+        const raw = copilot?.completionConditions?.schedulingGroup;
+        const group = (typeof raw === 'string' && raw.trim()) ? raw.trim().slice(0, 200) : lease.copilotId;
+        const acquiredMs = new Date(lease.acquiredAt).getTime();
+        const releasedMs = lease.releasedAt ? new Date(lease.releasedAt).getTime() : acquiredMs;
+        const ts = Math.max(acquiredMs, releasedMs);
+        if (Number.isFinite(ts) && ts > (map.get(group) || 0)) {
+          map.set(group, ts);
+        }
+      }
+      return map;
+    },
+
+    async getActiveQuantumGroups(now) {
+      const atMs = nowDate(now).getTime();
+      const set = new Set();
+      for (const lease of state.leases.values()) {
+        if (lease.state !== 'released' || lease.releaseReason !== 'discovery_completed') continue;
+        if (new Date(lease.quantumExpiresAt).getTime() <= atMs) continue;
+        const copilot = state.copilots.get(lease.copilotId);
+        const raw = copilot?.completionConditions?.schedulingGroup;
+        const group = (typeof raw === 'string' && raw.trim()) ? raw.trim().slice(0, 200) : lease.copilotId;
+        set.add(group);
+      }
+      return set;
+    },
+
     async getLease(leaseId) {
       const row = state.leases.get(leaseId);
       return row ? clone(row) : null;
@@ -334,17 +364,44 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       if (enumerate(state.leases.values()).some((lease) => lease.copilotId === copilotId && ['active', 'releasing'].includes(lease.state))) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.slotKey === slotKey && ['active', 'releasing'].includes(lease.state))) return null;
       const group = copilot.completionConditions?.schedulingGroup;
-      const prior = group && enumerate(state.leases.values()).filter(lease =>
-        state.copilots.get(lease.copilotId)?.completionConditions?.schedulingGroup === group &&
-        new Date(lease.quantumExpiresAt).getTime() > at.getTime())
-        .sort((left, right) => new Date(right.quantumExpiresAt) - new Date(left.quantumExpiresAt))[0];
+      const prior = group && enumerate(state.leases.values()).filter(lease => {
+        if (state.copilots.get(lease.copilotId)?.completionConditions?.schedulingGroup !== group) return false;
+        const unexpired = new Date(lease.quantumExpiresAt).getTime() > at.getTime();
+        const savedRemaining = lease.state === 'released' &&
+          lease.releaseReason !== 'round_robin_quantum_expired' &&
+          Number(lease.resources?.remainingQuantumMs) > 0;
+        return unexpired || savedRemaining;
+      })
+        .sort((left, right) =>
+          (new Date(right.updatedAt) - new Date(left.updatedAt)) ||
+          (new Date(right.quantumExpiresAt) - new Date(left.quantumExpiresAt)))[0];
+      const priorResources = prior?.resources || {};
+      const priorRemaining = Number(priorResources.remainingQuantumMs);
+      const hasSavedRemaining = Number.isFinite(priorRemaining) && priorRemaining > 0 &&
+        prior?.state === 'released' && prior?.releaseReason !== 'round_robin_quantum_expired';
+      const leaseResources = { ...clone(resources), preparationStartedAt: at.toISOString() };
+      let quantumStartedAt = at;
+      let quantumExpiresAt = new Date(at.getTime() + quantumMs);
+      if (hasSavedRemaining) {
+        const budgetMs = Math.min(quantumMs, Math.max(0, priorRemaining));
+        leaseResources.remainingQuantumMs = budgetMs;
+        leaseResources.quantumBudgetMs = budgetMs;
+        quantumStartedAt = at;
+        quantumExpiresAt = new Date(at.getTime() + budgetMs);
+      } else if (prior && new Date(prior.quantumExpiresAt).getTime() > at.getTime()) {
+        quantumStartedAt = prior.quantumStartedAt || at;
+        quantumExpiresAt = prior.quantumExpiresAt;
+        leaseResources.quantumInherited = true;
+        if (priorResources.executionStartedAt) {
+          leaseResources.executionStartedAt = priorResources.executionStartedAt;
+        }
+      }
       const lease = {
         leaseId, slotKey, copilotId, ownerId, state: 'active',
-        resources: { ...clone(resources), ...(prior?.resources?.executionStartedAt ?
-          { executionStartedAt: prior.resources.executionStartedAt } : {}) },
+        resources: leaseResources,
         leaseExpiresAt: new Date(at.getTime() + leaseMs),
-        quantumStartedAt: prior?.quantumStartedAt || at,
-        quantumExpiresAt: prior?.quantumExpiresAt || new Date(at.getTime() + quantumMs),
+        quantumStartedAt,
+        quantumExpiresAt,
         acquiredAt: at, renewedAt: at, pausingStartedAt: null, releasedAt: null,
         releaseReason: null, createdAt: at, updatedAt: at
       };
@@ -374,13 +431,36 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       return clone(lease);
     },
 
+    async markLeasePreparing({ leaseId, stage = 'preparation', now }) {
+      const lease = state.leases.get(leaseId);
+      if (!lease || lease.state !== 'active' || lease.resources.executionStartedAt) return null;
+      if (lease.resources.phase === 'preparation' && lease.resources.preparationStage === stage) {
+        return clone(lease);
+      }
+      const at = nowDate(now);
+      lease.resources.phase = 'preparation';
+      lease.resources.preparationStage = stage;
+      lease.resources.preparationStartedAt = lease.resources.preparationStartedAt ||
+        new Date(lease.acquiredAt).toISOString();
+      lease.updatedAt = at;
+      return clone(lease);
+    },
+
     async markLeaseExecutionStarted({ leaseId, quantumMs, now }) {
       const lease = state.leases.get(leaseId);
       if (!lease || lease.state !== 'active' || lease.resources.executionStartedAt) return null;
       const at = nowDate(now);
+      const savedRemaining = Number(lease.resources.remainingQuantumMs);
+      const budgetMs = Number.isFinite(savedRemaining) && savedRemaining > 0
+        ? Math.min(quantumMs, Math.max(0, savedRemaining))
+        : quantumMs;
+      lease.resources.phase = 'executing';
       lease.resources.executionStartedAt = at.toISOString();
+      lease.resources.quantumBudgetMs = budgetMs;
+      lease.resources.remainingQuantumMs = budgetMs;
+      lease.resources.preparationDurationMs = Math.max(0, at.getTime() - new Date(lease.acquiredAt).getTime());
       lease.quantumStartedAt = at;
-      lease.quantumExpiresAt = new Date(at.getTime() + quantumMs);
+      lease.quantumExpiresAt = new Date(at.getTime() + budgetMs);
       lease.updatedAt = at;
       return clone(lease);
     },
@@ -431,6 +511,21 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
         new Date(lease.resources.executionStartedAt).getTime() : NaN;
       const activeDeltaMs = Number.isFinite(executionMs) ?
         Math.max(0, at.getTime() - Math.max(lease.acquiredAt.getTime(), executionMs)) : 0;
+      const quantumExpiresMs = new Date(lease.quantumExpiresAt).getTime();
+      let remainingQuantumMs = 0;
+      if (reason === 'round_robin_quantum_expired') {
+        remainingQuantumMs = 0;
+      } else if (Number.isFinite(executionMs) && Number.isFinite(quantumExpiresMs)) {
+        remainingQuantumMs = Math.max(0, quantumExpiresMs - at.getTime());
+      } else if (Number.isFinite(Number(lease.resources.remainingQuantumMs))) {
+        remainingQuantumMs = Math.max(0, Number(lease.resources.remainingQuantumMs));
+      } else if (Number.isFinite(Number(lease.resources.quantumBudgetMs))) {
+        remainingQuantumMs = Math.max(0, Number(lease.resources.quantumBudgetMs));
+      } else if (reason === 'preparation_yield') {
+        remainingQuantumMs = Math.max(0, quantumExpiresMs - new Date(lease.acquiredAt).getTime());
+      }
+      lease.resources.executionElapsedMs = activeDeltaMs;
+      lease.resources.remainingQuantumMs = remainingQuantumMs;
       const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
       Object.assign(copilot, clone(patch), {
         status: copilotStatus,
@@ -1155,7 +1250,7 @@ function createTestService(options = {}) {
     clients: fake.clients,
     config,
     clock,
-    logger: null,
+    logger: options.logger || null,
     resourceProvider: options.resourceProvider,
     messaging
   });

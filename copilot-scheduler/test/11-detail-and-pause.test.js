@@ -128,3 +128,56 @@ test('slow detail cancellation cannot delay discovery pause and capacity release
   await request;
   assert.ok(c.calls.some(call => call.name === 'mapsWorker.release'));
 });
+
+test('stopExternalWork never pauses or releases a Maps Worker plan owned by another Copilot', async () => {
+  const c = await fixture();
+  await c.repository.updateStage(c.copilot.copilotId, 'coverage', {
+    status: 'running', externalId: c.ids.coverage, checkpoint: { coverageMode: 'm05' }
+  }, { now: c.clock.now() });
+  c.clientState.coverage.city_data = { plans: { Dentist: c.ids.plan } };
+  c.clientState.worker = { active: true, status: 'running', planId: 'foreign-copilot-plan' };
+  await c.service.pipeline.stopExternalWork(c.copilot, c.clock.now());
+  assert.equal(c.calls.filter(call => ['mapsWorker.pause', 'mapsWorker.release'].includes(call.name)).length, 0);
+});
+
+test('pauseExternalWork persists needsResume checkpoint even when a downstream stop fails', async () => {
+  const c = await fixture();
+  await c.repository.updateStage(c.copilot.copilotId, 'coverage', {
+    status: 'running', externalId: c.ids.coverage, checkpoint: { coverageMode: 'm05' }
+  }, { now: c.clock.now() });
+  c.clientState.coverage.city_data = { plans: { Dentist: c.ids.plan } };
+  c.clients.coverage.pause = async () => { throw new Error('temporary coverage outage'); };
+  await assert.rejects(
+    c.service.pipeline.pauseExternalWork(c.copilot, c.clock.now()),
+    /temporary coverage outage/
+  );
+  const work = await c.service.pipeline.getWorkState(c.copilot.copilotId);
+  assert.equal(work.needsResume, true);
+});
+
+test('delayed pauseCopilot is idempotent while pausing and resumeCopilot rejects PAUSE_IN_PROGRESS', async () => {
+  const c = createTestService();
+  const copilot = await c.service.registerCopilot({ country: 'NL', keyword: 'Dentist' });
+  await c.service.scheduler.tick(c.clock.now());
+  const first = await c.service.pauseCopilot(copilot.copilotId);
+  assert.equal(first.status, 'pausing');
+  assert.equal(first.userPaused, true);
+  const second = await c.service.pauseCopilot(copilot.copilotId);
+  assert.equal(second.status, 'pausing');
+  assert.equal(second.userPaused, true);
+  await assert.rejects(
+    c.service.resumeCopilot(copilot.copilotId),
+    error => error.code === 'PAUSE_IN_PROGRESS'
+  );
+});
+
+test('enrichment cycle never admits a Copilot while pausing', async () => {
+  const c = await fixture();
+  await c.repository.updateCopilot(c.copilot.copilotId, {
+    status: 'pausing', userPaused: false
+  }, { now: c.clock.now() });
+  const before = c.calls.length;
+  await c.service.enrich({ now: c.clock.now() });
+  assert.equal(c.calls.length, before, 'enrichment cycle must not call downstream services while pausing');
+  assert.equal((await c.repository.getCopilot(c.copilot.copilotId)).status, 'pausing');
+});

@@ -23,32 +23,81 @@ function stageMap(stages) {
   return map;
 }
 
+const OWNERSHIP_ERROR_CODES = new Set([
+  'WORKER_OWNED_BY_OTHER_PLAN',
+  'WORKER_BUSY',
+  'WORKER_ALREADY_ACTIVE',
+  'PLAN_MISMATCH',
+  'SCHEDULER_LEASE_REQUIRED'
+]);
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  'DEPENDENCY_UNAVAILABLE',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  '40001',
+  '40P01',
+  '55P03'
+]);
+
+const AMBIGUOUS_CODES = new Set([
+  'DEPENDENCY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT'
+]);
+
 function serializeError(error) {
-  if (!error) return { code: 'UNKNOWN_ERROR', message: 'Unknown error' };
+  if (!error) return { code: 'UNKNOWN_ERROR', message: 'Unknown error', category: 'transient' };
+  const classified = classifyErrorRaw(error);
   return {
     code: error.dependsOnCode || error.code || error.name || 'DEPENDENCY_ERROR',
+    category: classified.category,
     message: error.message || String(error),
     service: error.service || null,
     statusCode: error.httpStatusCode || error.statusCode || null,
-    retryable: error.retryable === undefined ? null : Boolean(error.retryable)
+    retryable: Boolean(classified.retryable)
   };
 }
 
-function classifyError(error) {
+function classifyErrorRaw(error) {
+  const code = error?.dependsOnCode || error?.code || error?.cause?.code || '';
+  if (OWNERSHIP_ERROR_CODES.has(code)) {
+    return { category: 'ownership', retryable: true, code };
+  }
   if (error instanceof DependencyError) {
     const status = Number(error.httpStatusCode || error.statusCode || 502);
-    const retryable = Boolean(error.retryable) &&
-      (status >= 500 || status === 408 || status === 409 || status === 425 || status === 429);
-    return {
-      retryable,
-      code: error.dependsOnCode || `DEPENDENCY_HTTP_${status}`,
-      message: error.message,
-      details: serializeError(error)
-    };
+    if (AMBIGUOUS_CODES.has(code) || status === 408 || status === 504) {
+      return { category: 'ambiguous', retryable: Boolean(error.retryable !== false), code: code || `DEPENDENCY_HTTP_${status}` };
+    }
+    if (TRANSIENT_NETWORK_CODES.has(code) || status === 425 || status === 429 || status >= 500) {
+      return { category: 'transient', retryable: Boolean(error.retryable !== false), code: code || `DEPENDENCY_HTTP_${status}` };
+    }
+    if (status === 409 && error.retryable) {
+      return { category: 'transient', retryable: true, code: code || 'DEPENDENCY_HTTP_409' };
+    }
+    return { category: 'permanent', retryable: false, code: code || `DEPENDENCY_HTTP_${status}` };
   }
+  if (AMBIGUOUS_CODES.has(code)) {
+    return { category: 'ambiguous', retryable: true, code };
+  }
+  if (TRANSIENT_NETWORK_CODES.has(code)) {
+    return { category: 'transient', retryable: true, code };
+  }
+  return { category: 'transient', retryable: true, code: code || 'INTERNAL_ERROR' };
+}
+
+function classifyError(error) {
+  const raw = classifyErrorRaw(error);
   return {
-    retryable: true,
-    code: error?.code || 'INTERNAL_ERROR',
+    category: raw.category,
+    retryable: raw.retryable,
+    code: raw.code,
     message: error?.message || String(error),
     details: serializeError(error)
   };
@@ -159,6 +208,32 @@ function createPipeline({
   } = {}) {
     const classified = classifyError(error);
     const serialized = classified.details;
+    const existingStage = await repository.getStage(copilotId, stage);
+    const checkpoint = {
+      ...((existingStage && existingStage.checkpoint) || {}),
+      ...(checkpointPatch || {})
+    };
+    if (!classified.retryable) {
+      logger?.warn?.({
+        copilotId, stage, service: serialized.service,
+        errorCategory: classified.category, code: classified.code,
+        statusCode: serialized.statusCode, decision: 'terminal_permanent_failure'
+      }, 'Stage encountered permanent non-retryable error');
+      await repository.updateStage(copilotId, stage, {
+        status: 'failed',
+        lastError: serialized,
+        checkpoint,
+        incrementAttempt: true
+      }, { now });
+      await repository.recordEvent(copilotId, 'copilot.permanent_failure', {
+        stage, message: classified.message,
+        details: { code: classified.code, category: classified.category, statusCode: serialized.statusCode }, now
+      });
+      return {
+        status: 'failed', stage, error: serialized,
+        message: `Stage ${stage} failed permanently (${classified.code}): ${classified.message}`
+      };
+    }
     const retry = await repository.scheduleRetry({
       operationKey: operationKey(copilotId, stage),
       copilotId,
@@ -169,23 +244,18 @@ function createPipeline({
       error: serialized,
       now
     });
-    const existingStage = await repository.getStage(copilotId, stage);
-    const checkpoint = {
-      ...((existingStage && existingStage.checkpoint) || {}),
-      ...(checkpointPatch || {})
-    };
     if (retry.status === 'exhausted') {
-      await repository.updateStage(copilotId, stage, {
-        status: 'failed',
-        lastError: serialized,
-        checkpoint,
-        incrementAttempt: true
-      }, { now });
-      await repository.recordEvent(copilotId, 'copilot.retry_exhausted', {
-        stage, message: classified.message,
-        details: { code: classified.code, attemptCount: retry.attemptCount }, now
-      });
       if (exhaustedOutcome === 'completed_with_anomalies') {
+        await repository.updateStage(copilotId, stage, {
+          status: 'failed',
+          lastError: serialized,
+          checkpoint,
+          incrementAttempt: true
+        }, { now });
+        await repository.recordEvent(copilotId, 'copilot.retry_exhausted', {
+          stage, message: classified.message,
+          details: { code: classified.code, category: classified.category, attemptCount: retry.attemptCount }, now
+        });
         const updated = await markStageDone(copilotId, stage, {
           stageStatus: 'completed_with_anomalies',
           checkpoint: { ...checkpoint, exhaustedRetries: retry.attemptCount },
@@ -199,11 +269,71 @@ function createPipeline({
         });
         return { status: 'continue', stage: updated, retryExhausted: true };
       }
+      // Transient/ambiguous dependency communication failures (timeouts, 502/503/504,
+      // 429, connection resets, DB contention) must not permanently terminate an
+      // otherwise valid Copilot solely due to retry exhaustion.
+      const isDependencyOutage = error instanceof DependencyError && (
+        AMBIGUOUS_CODES.has(classified.code) ||
+        TRANSIENT_NETWORK_CODES.has(classified.code) ||
+        (classified.code.startsWith('DEPENDENCY_') &&
+          [408, 425, 429, 502, 503, 504].includes(Number(serialized.statusCode)))
+      );
+      if (isDependencyOutage) {
+        const nextAttemptAt = retry.nextAttemptAt ||
+          new Date(new Date(now).getTime() + config.retryMaxDelayMs);
+        logger?.warn?.({
+          copilotId, stage, service: serialized.service,
+          errorCategory: classified.category, code: classified.code,
+          attemptCount: retry.attemptCount, nextAttemptAt,
+          decision: 'deferred_dependency_recovery'
+        }, 'Dependency retries exhausted; deferring recovery instead of failing Copilot');
+        await repository.updateStage(copilotId, stage, {
+          status: 'waiting_for_dependencies',
+          lastError: serialized,
+          checkpoint: { ...checkpoint, recoveryDeferred: true, deferredAttempts: retry.attemptCount },
+          incrementAttempt: true
+        }, { now });
+        await repository.recordEvent(copilotId, 'copilot.dependency_recovery_deferred', {
+          stage,
+          message: classified.message,
+          details: {
+            code: classified.code,
+            category: classified.category,
+            attemptCount: retry.attemptCount,
+            nextAttemptAt
+          },
+          now
+        });
+        return {
+          status: 'retry',
+          stage,
+          retry: { ...retry, status: 'retrying', nextAttemptAt },
+          error: serialized,
+          recoveryDeferred: true,
+          message: classified.message
+        };
+      }
+      await repository.updateStage(copilotId, stage, {
+        status: 'failed',
+        lastError: serialized,
+        checkpoint,
+        incrementAttempt: true
+      }, { now });
+      await repository.recordEvent(copilotId, 'copilot.retry_exhausted', {
+        stage, message: classified.message,
+        details: { code: classified.code, category: classified.category, attemptCount: retry.attemptCount }, now
+      });
       return {
         status: 'failed', stage, error: serialized,
         message: `Stage ${stage} failed after ${retry.attemptCount} attempts: ${classified.message}`
       };
     }
+    logger?.warn?.({
+      copilotId, stage, service: serialized.service,
+      errorCategory: classified.category, code: classified.code,
+      attemptCount: retry.attemptCount, nextAttemptAt: retry.nextAttemptAt,
+      decision: 'retry_scheduled'
+    }, 'Stage retry scheduled after recoverable failure');
     await repository.updateStage(copilotId, stage, {
       status: 'waiting_for_dependencies',
       lastError: serialized,
@@ -215,6 +345,7 @@ function createPipeline({
       message: classified.message,
       details: {
         code: classified.code,
+        category: classified.category,
         attemptCount: retry.attemptCount,
         nextAttemptAt: retry.nextAttemptAt
       },
@@ -228,7 +359,7 @@ function createPipeline({
       stage,
       payload: {
         copilotId, stage, attemptCount: retry.attemptCount,
-        nextAttemptAt: retry.nextAttemptAt
+        nextAttemptAt: retry.nextAttemptAt, category: classified.category
       },
       now
     });
@@ -712,20 +843,48 @@ function createPipeline({
     if (status.active && status.planId === planId) {
       return status;
     }
-    if (status.active && status.planId && status.planId !== planId) {
+    if (status.planId && status.planId !== planId) {
+      logger?.warn?.({
+        copilotId,
+        requestedPlanId: planId,
+        workerPlanId: status.planId,
+        workerStatus: status.status || null,
+        workerActive: Boolean(status.active)
+      }, 'Maps Worker ownership conflict on startup; cooperative release required');
       throw new DependencyError(
-        `Maps Worker is already executing plan ${status.planId}; cooperative release is required before starting ${planId}.`,
+        `Maps Worker is already assigned to plan ${status.planId}; cooperative release is required before starting ${planId}.`,
         { code: 'WORKER_BUSY', dependsOnCode: 'WORKER_BUSY', statusCode: 409, retryable: true }
       );
+    }
+    if (!status.active && status.planId === planId &&
+        ['paused', 'interrupted'].includes(status.status) &&
+        typeof clients.mapsWorker.resume === 'function') {
+      try {
+        logger?.info?.({ copilotId, planId, workerStatus: status.status },
+          'Resuming existing Maps Worker assignment for plan');
+        return await guardedResume(copilotId, () => clients.mapsWorker.resume(), () => clients.mapsWorker.release(planId));
+      } catch (error) {
+        if (!(error instanceof DependencyError && error.httpStatusCode === 409 &&
+              error.dependsOnCode === 'WORKER_NOT_RESUMABLE')) {
+          throw error;
+        }
+      }
     }
     try {
       return await guardedResume(copilotId, () => clients.mapsWorker.start(planId), () => clients.mapsWorker.release(planId));
     } catch (error) {
       if (error instanceof DependencyError && error.httpStatusCode === 409 &&
-          error.dependsOnCode === 'WORKER_ALREADY_ACTIVE') {
+          ['WORKER_ALREADY_ACTIVE', 'WORKER_OWNED_BY_OTHER_PLAN'].includes(error.dependsOnCode)) {
         const latest = await clients.mapsWorker.status();
         if (latest.active && latest.planId === planId) return latest;
-        if (latest.active) {
+        if (latest.active || (latest.planId && latest.planId !== planId)) {
+          logger?.warn?.({
+            copilotId,
+            requestedPlanId: planId,
+            workerPlanId: latest.planId || null,
+            workerStatus: latest.status || null,
+            workerActive: Boolean(latest.active)
+          }, 'Maps Worker ownership conflict after start attempt; cooperative release required');
           throw new DependencyError(
             `Maps Worker is already executing plan ${latest.planId || 'unknown'}; cooperative release is required before starting ${planId}.`,
             { code: 'WORKER_BUSY', dependsOnCode: 'WORKER_BUSY', statusCode: 409, retryable: true }
@@ -1742,11 +1901,16 @@ function createPipeline({
     }
 
     async function resolveOwnedPlans() {
-      if (!coverageId) return planId ? [planId] : [];
+      const plans = new Set();
+      if (planId) plans.add(planId);
+      if (!coverageId) return [...plans];
       try {
         const coverage = await clients.coverage.get(coverageId);
-        return [...new Set(Object.values(coverage?.city_data?.plans ||
-          coverage?.cityData?.plans || {}).filter(Boolean))];
+        const cityPlans = coverage?.city_data?.plans || coverage?.cityData?.plans || {};
+        for (const id of Object.values(cityPlans)) {
+          if (id) plans.add(id);
+        }
+        return [...plans];
       } catch (error) {
         return null;
       }
@@ -1855,17 +2019,56 @@ function createPipeline({
 
     let ownership = classifyWorker(worker, ownedPlans);
     if (ownership === 'foreign' || ownership === 'unverified') {
-      if (ownership === 'foreign' && worker.planId &&
-          await repository.orphanedScheduledPlan?.(worker.planId)) {
-        if (worker.active && worker.status !== 'paused') {
-          await clients.mapsWorker.pause();
-        } else {
-          await clients.mapsWorker.release(worker.planId);
+      const orphanOwnerId = (ownership === 'foreign' && worker.planId && !ownedPlans.includes(worker.planId))
+        ? await repository.orphanedScheduledPlan?.(worker.planId, {
+          excludeCopilotId: copilot.copilotId,
+          now
+        })
+        : null;
+      if (orphanOwnerId) {
+        const action = (worker.active && worker.status !== 'paused') ? 'pause' : 'release';
+        logger?.info?.({
+          copilotId: copilot.copilotId,
+          leaseId: lease.leaseId,
+          workerPlanId: worker.planId,
+          workerStatus: worker.status || null,
+          workerActive: Boolean(worker.active),
+          orphanOwnerCopilotId: orphanOwnerId,
+          action
+        }, 'Releasing genuinely orphaned scheduled Maps Worker plan');
+        try {
+          if (action === 'pause') {
+            await clients.mapsWorker.pause();
+          } else {
+            await clients.mapsWorker.release(worker.planId);
+          }
+        } catch (error) {
+          if (error instanceof DependencyError && error.httpStatusCode === 409 &&
+              error.dependsOnCode === 'WORKER_NOT_ACTIVE') {
+            // Concurrent completion/release; next tick confirms idle state.
+          } else if (error instanceof DependencyError && error.httpStatusCode === 409 &&
+              error.dependsOnCode === 'PLAN_MISMATCH') {
+            await noteOwnershipIssue('orphan_release_plan_mismatch', worker);
+            state.workerReleased = false;
+            await savePauseState();
+            return { status: 'pending', reason: 'worker_plan_mismatch', workerStatus: worker.status || null };
+          } else {
+            throw error;
+          }
         }
         state.workerReleased = false;
         await savePauseState();
         return { status: 'pending', reason: 'orphaned_scheduled_worker_releasing' };
       }
+      logger?.warn?.({
+        copilotId: copilot.copilotId,
+        leaseId: lease.leaseId,
+        ownership,
+        workerPlanId: worker.planId || null,
+        workerStatus: worker.status || null,
+        workerActive: Boolean(worker.active),
+        ownedPlans
+      }, 'Maps Worker ownership could not be verified for cooperative release');
       await noteOwnershipIssue(ownership, worker);
       state.workerReleased = false;
       await savePauseState();
@@ -2059,9 +2262,26 @@ function createPipeline({
     })());
     // Attempt every stop even if another downstream service is unavailable.
     const results = await Promise.allSettled(stops);
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure) throw failure.reason;
-    await setWorkState(copilot.copilotId, { needsResume: true }, now);
+    const failures = results.filter(result => result.status === 'rejected');
+    await setWorkState(copilot.copilotId, { needsResume: true, pauseRequestedAt: now }, now);
+    if (failures.length) {
+      logger?.warn?.({
+        copilotId: copilot.copilotId,
+        planId,
+        coverageId,
+        stopCount: stops.length,
+        failureCount: failures.length,
+        err: failures[0].reason?.message || String(failures[0].reason)
+      }, 'One or more external pause stops failed; needsResume checkpoint preserved');
+      throw failures[0].reason;
+    }
+    logger?.info?.({
+      copilotId: copilot.copilotId,
+      planId,
+      coverageId,
+      stopCount: stops.length,
+      decision: 'external_pause_confirmed'
+    }, 'External pause stops confirmed and checkpoints preserved');
   }
 
   async function stopExternalWork(copilot, nowInput) {
@@ -2086,11 +2306,28 @@ function createPipeline({
       }
     }
     if (planId && !isStageDone(stages.coverage) && !(copilot.city && !coverageId)) {
+      const ownedPlans = new Set([planId]);
+      if (coverageId) {
+        try {
+          const coverage = await clients.coverage.get(coverageId);
+          for (const id of Object.values(coverage?.city_data?.plans || coverage?.cityData?.plans || {})) {
+            if (id) ownedPlans.add(id);
+          }
+        } catch {
+          // Keep planId as minimum known scope when coverage metadata is unavailable.
+        }
+      }
       try {
         const worker = await clients.mapsWorker.status();
-        if (worker.active || worker.planId) {
-          await clients.mapsWorker.pause();
-          await clients.mapsWorker.release(worker.planId || planId);
+        if (worker.planId && ownedPlans.has(worker.planId)) {
+          if (worker.active) await clients.mapsWorker.pause();
+          await clients.mapsWorker.release(worker.planId);
+        } else if (worker.planId) {
+          logger?.info?.({
+            copilotId: copilot.copilotId,
+            requestedPlanId: planId,
+            workerPlanId: worker.planId
+          }, 'Skipping Maps Worker stop because active plan belongs to another Copilot');
         }
       } catch (error) {
         if (!(error instanceof DependencyError && error.httpStatusCode === 409 &&
@@ -2143,6 +2380,9 @@ function createPipeline({
       advanceGeographic(copilot, freshStages.geographic, now)
     );
     if (geographic.status !== 'done' && geographic.status !== 'continue') {
+      if (leaseId && !enrichmentOnly && repository.markLeasePreparing) {
+        await repository.markLeasePreparing({ leaseId, stage: 'geographic', now });
+      }
       if (geographic.status === 'active') return { status: 'running' };
       return geographic;
     }
@@ -2151,6 +2391,9 @@ function createPipeline({
       advanceSearchPlan(copilot, freshStages.search_plan, now)
     );
     if (planStage.status !== 'done' && planStage.status !== 'continue') {
+      if (leaseId && !enrichmentOnly && repository.markLeasePreparing) {
+        await repository.markLeasePreparing({ leaseId, stage: 'search_plan', now });
+      }
       if (planStage.status === 'active') return { status: 'running' };
       return planStage;
     }
@@ -2187,10 +2430,22 @@ function createPipeline({
       if (worker.active && worker.currentExecutionId && detailPlanIds.includes(worker.planId)) {
         const startedLease = await repository.markLeaseExecutionStarted({ leaseId,
           quantumMs: config.quantumMs, now });
-        if (startedLease) logger?.info?.({ copilotId, leaseId, planId: worker.planId,
-          executionId: worker.currentExecutionId, quantumStartedAt: startedLease.quantumStartedAt,
-          quantumExpiresAt: startedLease.quantumExpiresAt },
-        'Maps execution started; parent discovery quantum began');
+        if (startedLease) logger?.info?.({
+          copilotId,
+          parentSchedulingGroup: copilot.completionConditions?.schedulingGroup || copilotId,
+          leaseId,
+          planId: worker.planId,
+          executionId: worker.currentExecutionId,
+          preparationStartedAt: startedLease.resources?.preparationStartedAt || startedLease.acquiredAt,
+          preparationDurationMs: startedLease.resources?.preparationDurationMs ?? 0,
+          executionStartedAt: startedLease.resources?.executionStartedAt || null,
+          quantumBudgetMs: startedLease.resources?.quantumBudgetMs ?? config.quantumMs,
+          remainingQuantumMs: startedLease.resources?.remainingQuantumMs ?? config.quantumMs,
+          quantumStartedAt: startedLease.quantumStartedAt,
+          quantumExpiresAt: startedLease.quantumExpiresAt
+        }, 'Maps execution started; parent discovery quantum began');
+      } else if (repository.markLeasePreparing) {
+        await repository.markLeasePreparing({ leaseId, stage: 'worker_startup', now });
       }
     }
     const detailMetrics = [];

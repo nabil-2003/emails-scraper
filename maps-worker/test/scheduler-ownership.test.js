@@ -85,3 +85,59 @@ test('a missing lease relation cannot bypass the transactional activation check'
   assert.ok(statements.includes('ROLLBACK'));
   assert.equal(statements.some(sql => sql.includes('INSERT INTO maps_worker.worker_state')), false);
 });
+
+test('M04 rejects start for a different plan while an unreleased plan is assigned', async () => {
+  let state = {
+    workerId: 'worker-1', status: 'paused', planId: 'plan-a',
+    currentExecutionId: null, retryFailedOnStart: false, lastError: null
+  };
+  const service = createWorkerService({
+    repository: {
+      getWorkerState: async () => ({ ...state }),
+      planHasSchedulerLease: async () => true,
+      saveWorkerState: async next => (state = { ...next }),
+      saveAuthorizedWorkerState: async next => (state = { ...next })
+    },
+    planner: { health: async () => ({ status: 'ok' }), getPlan: async () => ({ keywords: ['x'], pendingJobs: 1 }) },
+    browserManager: { interruptActivePages: async () => {}, close: async () => {} },
+    config: { workerId: 'worker-1', pollIntervalMs: 10, navigationAttempts: 1, retryBaseMs: 10 }
+  });
+  await service.initialize();
+  await assert.rejects(service.start('plan-b'), { statusCode: 409, code: 'WORKER_OWNED_BY_OTHER_PLAN' });
+  assert.equal(state.planId, 'plan-a');
+  await service.release('plan-a');
+  assert.equal(state.planId, null);
+  assert.equal(state.status, 'idle');
+});
+
+test('M04 serializes concurrent release and pause so pause cannot overwrite idle state', async () => {
+  let state = {
+    workerId: 'worker-1', status: 'paused', planId: 'plan-a',
+    currentExecutionId: null, retryFailedOnStart: false, lastError: null
+  };
+  const service = createWorkerService({
+    repository: {
+      getWorkerState: async () => ({ ...state }),
+      getExecution: async () => null,
+      planHasSchedulerLease: async () => true,
+      saveWorkerState: async next => (state = { ...next }),
+      saveAuthorizedWorkerState: async next => (state = { ...next })
+    },
+    planner: { health: async () => ({ status: 'ok' }), getPlan: async () => ({ keywords: ['x'], pendingJobs: 1 }) },
+    browserManager: {
+      interruptActivePages: async () => { await new Promise(resolve => setTimeout(resolve, 15)); },
+      close: async () => {}
+    },
+    config: { workerId: 'worker-1', pollIntervalMs: 10, navigationAttempts: 1, retryBaseMs: 10 }
+  });
+  await service.initialize();
+  const [releaseResult, pauseResult] = await Promise.allSettled([
+    service.release('plan-a'),
+    service.pause()
+  ]);
+  assert.equal(releaseResult.status, 'fulfilled');
+  assert.equal(pauseResult.status, 'rejected');
+  assert.equal(pauseResult.reason.code, 'WORKER_NOT_ACTIVE');
+  assert.equal(state.status, 'idle');
+  assert.equal(state.planId, null);
+});

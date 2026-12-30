@@ -126,7 +126,7 @@ function createService({pool,config,logger,fetchImpl=fetch}) {
       if(workerState.waiting) {
         await pool.query(`UPDATE ${S}.sessions SET error=$2,updated_at=now() WHERE coverage_id=$1`,
           [session.coverage_id,JSON.stringify({code:workerState.reason,zoneId:zone.zone_id,planId:zone.plan_id})]);
-      } else if(sessionNow.error?.code?.startsWith('WORKER_')) {
+      } else if(sessionNow.error?.code?.startsWith('WORKER_') || sessionNow.error?.code === 'SCHEDULER_LEASE_REQUIRED') {
         await pool.query(`UPDATE ${S}.sessions SET error=NULL,updated_at=now() WHERE coverage_id=$1`,[session.coverage_id]);
       }
       await delay(config.pollMs);

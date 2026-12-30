@@ -35,6 +35,13 @@ function createWorkerService({
   let activeExecutionId = null;
   let leaseLost = null;
   let currentJob = null;
+  let controlChain = Promise.resolve();
+
+  function withControlLock(fn) {
+    const run = controlChain.then(fn, fn);
+    controlChain = run.catch(() => {});
+    return run;
+  }
 
   async function saveAuthorizedState(next) {
     if (repository.saveAuthorizedWorkerState) {
@@ -70,13 +77,35 @@ function createWorkerService({
   }
 
   async function start(planId) {
+    return withControlLock(() => startUnlocked(planId));
+  }
+
+  async function startUnlocked(planId) {
     if (loopPromise) {
+      logger?.warn?.({
+        requestedPlanId: planId,
+        currentPlanId: state?.planId || null,
+        status: state?.status || null
+      }, 'Maps Worker start rejected: worker already active');
       throw new WorkerServiceError('The Maps Worker is already active.', 409, 'WORKER_ALREADY_ACTIVE');
     }
     if (!planId) {
       throw new WorkerServiceError('planId is required to start the Maps Worker.', 400);
     }
+    if (state?.planId && state.planId !== planId) {
+      logger?.warn?.({
+        requestedPlanId: planId,
+        currentPlanId: state.planId,
+        status: state.status || null
+      }, 'Maps Worker start rejected: different plan is still assigned and must be released first');
+      throw new WorkerServiceError(
+        `The Maps Worker is assigned to plan ${state.planId}; release it before starting ${planId}.`,
+        409,
+        'WORKER_OWNED_BY_OTHER_PLAN'
+      );
+    }
     if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(planId)) {
+      logger?.warn?.({ requestedPlanId: planId }, 'Maps Worker start rejected: no active scheduler lease');
       throw new WorkerServiceError('An active scheduler lease is required for this plan.', 409, 'SCHEDULER_LEASE_REQUIRED');
     }
     const health = await planner.health();
@@ -104,6 +133,7 @@ function createWorkerService({
       retryFailedOnStart,
       lastError: null
     });
+    logger?.info?.({ planId, workerId: state.workerId }, 'Maps Worker ownership acquired for plan');
     startLoop(planId);
     if (detailWorker) await detailWorker.resume();
     return getStatus();
@@ -132,6 +162,10 @@ function createWorkerService({
   }
 
   async function pause() {
+    return withControlLock(() => pauseUnlocked());
+  }
+
+  async function pauseUnlocked() {
     if (!state?.planId || (!loopPromise && state.status !== 'paused')) {
       throw new WorkerServiceError('The Maps Worker has no active plan.', 409, 'WORKER_NOT_ACTIVE');
     }
@@ -146,15 +180,22 @@ function createWorkerService({
     await browserManager.interruptActivePages();
     if (detailWorker?.pausePlans && state.planId) await detailWorker.pausePlans([state.planId]);
     else await detailWorker?.pause();
+    logger?.info?.({ planId: state.planId, executionId: activeExecutionId }, 'Maps Worker paused active plan');
     return getStatus();
   }
 
   async function release(planId = null) {
+    return withControlLock(() => releaseUnlocked(planId));
+  }
+
+  async function releaseUnlocked(planId = null) {
     if (!state) state = await repository.getWorkerState(config.workerId || randomUUID());
     if (!state.planId && !loopPromise) {
       return getStatus();
     }
     if (planId && state.planId && state.planId !== planId) {
+      logger?.warn?.({ requestedPlanId: planId, currentPlanId: state.planId, status: state.status || null },
+        'Maps Worker release rejected: plan mismatch');
       throw new WorkerServiceError(
         'The Maps Worker is assigned to a different plan.',
         409,
@@ -199,10 +240,15 @@ function createWorkerService({
   }
 
   async function resume() {
+    return withControlLock(() => resumeUnlocked());
+  }
+
+  async function resumeUnlocked() {
     if (!state?.planId) {
       throw new WorkerServiceError('There is no plan to resume.', 409, 'WORKER_NOT_RESUMABLE');
     }
     if (repository.planHasSchedulerLease && !await repository.planHasSchedulerLease(state.planId)) {
+      logger?.warn?.({ planId: state.planId }, 'Maps Worker resume rejected: no active scheduler lease');
       throw new WorkerServiceError('An active scheduler lease is required for this plan.', 409, 'SCHEDULER_LEASE_REQUIRED');
     }
     pauseRequested = false;
@@ -225,6 +271,7 @@ function createWorkerService({
       });
       startLoop(state.planId);
     }
+    logger?.info?.({ planId: state.planId, workerId: state.workerId }, 'Maps Worker resumed plan ownership');
     if (detailWorker) await detailWorker.resume();
     return getStatus();
   }

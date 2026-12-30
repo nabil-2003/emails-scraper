@@ -286,17 +286,23 @@ class CopilotSchedulerRepository {
     this.pool = pool;
   }
 
-  async orphanedScheduledPlan(planId) {
+  async orphanedScheduledPlan(planId, { excludeCopilotId = null, now = null } = {}) {
     const result = await this.pool.query(
       `SELECT s.copilot_id FROM ${SCHEMA}.copilot_pipeline_stages s
-       WHERE ((s.stage = 'search_plan' AND s.external_id = $1)
+       WHERE ((s.stage = 'search_plan'
+           AND (s.external_id = $1 OR s.checkpoint->>'planId' = $1))
          OR (s.stage = 'coverage' AND EXISTS (
            SELECT 1 FROM coverage_engine.zones z
-           WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1)))
+           WHERE (z.coverage_id::text = s.external_id
+               OR z.coverage_id::text = s.checkpoint->>'coverageId')
+             AND z.plan_id::text = $1)))
+         AND ($2::text IS NULL OR s.copilot_id <> $2)
          AND NOT EXISTS (
            SELECT 1 FROM ${SCHEMA}.scheduling_leases l
-           WHERE l.copilot_id = s.copilot_id AND l.state = 'active' AND l.lease_expires_at > NOW())
-       LIMIT 1`, [planId]
+           WHERE l.copilot_id = s.copilot_id
+             AND l.state IN ('active', 'releasing')
+             AND l.lease_expires_at > COALESCE($3::timestamptz, NOW()))
+       LIMIT 1`, [planId, excludeCopilotId, now]
     );
     return result.rows[0]?.copilot_id || null;
   }
@@ -758,6 +764,37 @@ class CopilotSchedulerRepository {
     return result.rows.map(leaseToJson);
   }
 
+  async getLastServedByGroup() {
+    const result = await this.pool.query(
+      `SELECT COALESCE(NULLIF(BTRIM(c.completion_conditions->>'schedulingGroup'), ''), c.copilot_id) AS scheduling_group,
+              MAX(GREATEST(l.acquired_at, COALESCE(l.released_at, l.acquired_at))) AS last_served_at
+       FROM ${SCHEMA}.scheduling_leases l
+       JOIN ${SCHEMA}.copilots c ON c.copilot_id = l.copilot_id
+       GROUP BY 1`
+    );
+    const map = new Map();
+    for (const row of result.rows) {
+      const ts = new Date(row.last_served_at).getTime();
+      if (row.scheduling_group && Number.isFinite(ts)) {
+        map.set(row.scheduling_group, ts);
+      }
+    }
+    return map;
+  }
+
+  async getActiveQuantumGroups(now) {
+    const result = await this.pool.query(
+      `SELECT DISTINCT COALESCE(NULLIF(BTRIM(c.completion_conditions->>'schedulingGroup'), ''), c.copilot_id) AS scheduling_group
+       FROM ${SCHEMA}.scheduling_leases l
+       JOIN ${SCHEMA}.copilots c ON c.copilot_id = l.copilot_id
+       WHERE l.state = 'released'
+         AND l.release_reason = 'discovery_completed'
+         AND l.quantum_expires_at > $1`,
+      [now]
+    );
+    return new Set(result.rows.map((row) => row.scheduling_group).filter(Boolean));
+  }
+
   async getLease(leaseId) {
     const result = await this.pool.query(
       `SELECT * FROM ${SCHEMA}.scheduling_leases WHERE lease_id = $1`,
@@ -798,18 +835,38 @@ class CopilotSchedulerRepository {
       if (existingSlot.rowCount) return null;
       const group = copilot.completion_conditions?.schedulingGroup;
       const prior = group ? await client.query(
-        `SELECT l.quantum_started_at, l.quantum_expires_at, l.resources
+        `SELECT l.quantum_started_at, l.quantum_expires_at, l.resources, l.state, l.release_reason
          FROM ${SCHEMA}.scheduling_leases l
          JOIN ${SCHEMA}.copilots c ON c.copilot_id = l.copilot_id
          WHERE c.completion_conditions->>'schedulingGroup' = $1
-           AND l.quantum_expires_at > $2
-         ORDER BY l.quantum_expires_at DESC LIMIT 1`, [group, now]) : null;
+           AND (l.quantum_expires_at > $2
+                OR (l.state = 'released'
+                    AND COALESCE(l.release_reason, '') <> 'round_robin_quantum_expired'
+                    AND (l.resources->>'remainingQuantumMs')::numeric > 0))
+         ORDER BY l.updated_at DESC, l.quantum_expires_at DESC LIMIT 1`, [group, now]) : null;
       const inherited = prior?.rows[0];
-      const quantumStart = inherited?.quantum_started_at || now;
-      const quantumEnd = inherited?.quantum_expires_at || new Date(new Date(now).getTime() + quantumMs);
-      const leaseResources = { ...resources };
-      const inheritedExecutionStart = json(inherited?.resources, {}).executionStartedAt;
-      if (inheritedExecutionStart) leaseResources.executionStartedAt = inheritedExecutionStart;
+      const inheritedResources = json(inherited?.resources, {});
+      const inheritedRemaining = Number(inheritedResources.remainingQuantumMs);
+      const hasSavedRemaining = Number.isFinite(inheritedRemaining) && inheritedRemaining > 0 &&
+        inherited?.state === 'released' && inherited?.release_reason !== 'round_robin_quantum_expired';
+      const nowMs = new Date(now).getTime();
+      const leaseResources = { ...resources, preparationStartedAt: new Date(now).toISOString() };
+      let quantumStart = now;
+      let quantumEnd = new Date(nowMs + quantumMs);
+      if (hasSavedRemaining) {
+        const budgetMs = Math.min(quantumMs, Math.max(0, inheritedRemaining));
+        leaseResources.remainingQuantumMs = budgetMs;
+        leaseResources.quantumBudgetMs = budgetMs;
+        quantumStart = now;
+        quantumEnd = new Date(nowMs + budgetMs);
+      } else if (inherited && new Date(inherited.quantum_expires_at).getTime() > nowMs) {
+        quantumStart = inherited.quantum_started_at || now;
+        quantumEnd = inherited.quantum_expires_at;
+        leaseResources.quantumInherited = true;
+        if (inheritedResources.executionStartedAt) {
+          leaseResources.executionStartedAt = inheritedResources.executionStartedAt;
+        }
+      }
       const leaseResult = await client.query(
         `INSERT INTO ${SCHEMA}.scheduling_leases
            (lease_id, slot_key, copilot_id, owner_id, state, resources,
@@ -866,19 +923,80 @@ class CopilotSchedulerRepository {
     return leaseToJson(result.rows[0]);
   }
 
+  async markLeasePreparing({ leaseId, stage = 'preparation', now }) {
+    return this.withTransaction(async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM ${SCHEMA}.scheduling_leases
+         WHERE lease_id = $1 AND state = 'active' FOR UPDATE`,
+        [leaseId]
+      );
+      if (!existing.rowCount) return null;
+      const row = existing.rows[0];
+      const currentResources = json(row.resources, {});
+      if (currentResources.executionStartedAt) return null;
+      if (currentResources.phase === 'preparation' && currentResources.preparationStage === stage) {
+        return leaseToJson(row);
+      }
+      const nextResources = {
+        ...currentResources,
+        phase: 'preparation',
+        preparationStage: stage,
+        preparationStartedAt: currentResources.preparationStartedAt || new Date(row.acquired_at).toISOString()
+      };
+      const result = await client.query(
+        `UPDATE ${SCHEMA}.scheduling_leases SET
+           resources = $2::jsonb,
+           updated_at = $3
+         WHERE lease_id = $1 AND state = 'active'
+           AND NOT (resources ? 'executionStartedAt')
+         RETURNING *`,
+        [leaseId, JSON.stringify(nextResources), now]
+      );
+      return leaseToJson(result.rows[0]);
+    });
+  }
+
   async markLeaseExecutionStarted({ leaseId, quantumMs, now }) {
-    const result = await this.pool.query(
-      `UPDATE ${SCHEMA}.scheduling_leases SET
-         resources = jsonb_set(resources, '{executionStartedAt}', to_jsonb($2::timestamptz)),
-         quantum_started_at = $2,
-         quantum_expires_at = $2::timestamptz + ($3 * INTERVAL '1 millisecond'),
-         updated_at = $2
-       WHERE lease_id = $1 AND state = 'active'
-         AND NOT (resources ? 'executionStartedAt')
-       RETURNING *`,
-      [leaseId, now, quantumMs]
-    );
-    return leaseToJson(result.rows[0]);
+    return this.withTransaction(async (client) => {
+      const existing = await client.query(
+        `SELECT * FROM ${SCHEMA}.scheduling_leases
+         WHERE lease_id = $1 AND state = 'active' FOR UPDATE`,
+        [leaseId]
+      );
+      if (!existing.rowCount) return null;
+      const row = existing.rows[0];
+      const currentResources = json(row.resources, {});
+      if (currentResources.executionStartedAt) return null;
+      const nowMs = new Date(now).getTime();
+      const acquiredMs = new Date(row.acquired_at).getTime();
+      const savedRemaining = Number(currentResources.remainingQuantumMs);
+      const budgetMs = Number.isFinite(savedRemaining) && savedRemaining > 0
+        ? Math.min(quantumMs, Math.max(0, savedRemaining))
+        : quantumMs;
+      const preparationDurationMs = Number.isFinite(acquiredMs) && Number.isFinite(nowMs)
+        ? Math.max(0, nowMs - acquiredMs)
+        : 0;
+      const nextResources = {
+        ...currentResources,
+        phase: 'executing',
+        executionStartedAt: new Date(nowMs).toISOString(),
+        quantumBudgetMs: budgetMs,
+        remainingQuantumMs: budgetMs,
+        preparationDurationMs
+      };
+      const result = await client.query(
+        `UPDATE ${SCHEMA}.scheduling_leases SET
+           resources = $2::jsonb,
+           quantum_started_at = $3,
+           quantum_expires_at = $3::timestamptz + ($4 * INTERVAL '1 millisecond'),
+           updated_at = $3
+         WHERE lease_id = $1 AND state = 'active'
+           AND NOT (resources ? 'executionStartedAt')
+         RETURNING *`,
+        [leaseId, JSON.stringify(nextResources), now, budgetMs]
+      );
+      return leaseToJson(result.rows[0]);
+    });
   }
 
   async extendQuantum({ leaseId, quantumMs, now }) {
@@ -970,24 +1088,44 @@ class CopilotSchedulerRepository {
         } : null;
       }
       const lease = leaseRow.rows[0];
-      await client.query(
-        `UPDATE ${SCHEMA}.scheduling_leases SET
-           state = $2,
-           released_at = $3,
-           release_reason = $4,
-           updated_at = $3
-         WHERE lease_id = $1`,
-        [leaseId, state, now, reason]
-      );
-      const current = await this._getCopilotForUpdate(client, lease.copilot_id);
-      const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
+      const leaseResources = json(lease.resources, {});
       const acquiredMs = new Date(lease.acquired_at).getTime();
-      const executionStartedAt = json(lease.resources, {}).executionStartedAt;
+      const executionStartedAt = leaseResources.executionStartedAt;
       const executionMs = executionStartedAt ? new Date(executionStartedAt).getTime() : NaN;
       const finalizedMs = new Date(now).getTime();
       const activeDeltaMs = Number.isFinite(acquiredMs) && Number.isFinite(executionMs) && Number.isFinite(finalizedMs)
         ? Math.max(0, finalizedMs - Math.max(acquiredMs, executionMs))
         : 0;
+      const quantumExpiresMs = new Date(lease.quantum_expires_at).getTime();
+      let remainingQuantumMs = 0;
+      if (reason === 'round_robin_quantum_expired') {
+        remainingQuantumMs = 0;
+      } else if (Number.isFinite(executionMs) && Number.isFinite(quantumExpiresMs)) {
+        remainingQuantumMs = Math.max(0, quantumExpiresMs - finalizedMs);
+      } else if (Number.isFinite(Number(leaseResources.remainingQuantumMs))) {
+        remainingQuantumMs = Math.max(0, Number(leaseResources.remainingQuantumMs));
+      } else if (Number.isFinite(Number(leaseResources.quantumBudgetMs))) {
+        remainingQuantumMs = Math.max(0, Number(leaseResources.quantumBudgetMs));
+      } else if (reason === 'preparation_yield' && Number.isFinite(acquiredMs) && Number.isFinite(quantumExpiresMs)) {
+        remainingQuantumMs = Math.max(0, quantumExpiresMs - acquiredMs);
+      }
+      const nextResources = {
+        ...leaseResources,
+        executionElapsedMs: activeDeltaMs,
+        remainingQuantumMs
+      };
+      await client.query(
+        `UPDATE ${SCHEMA}.scheduling_leases SET
+           state = $2,
+           released_at = $3,
+           release_reason = $4,
+           resources = $5::jsonb,
+           updated_at = $3
+         WHERE lease_id = $1`,
+        [leaseId, state, now, reason, JSON.stringify(nextResources)]
+      );
+      const current = await this._getCopilotForUpdate(client, lease.copilot_id);
+      const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
       const copilotPatch = {
         ...patch,
         status: copilotStatus,
@@ -1516,7 +1654,9 @@ class CopilotSchedulerRepository {
       );
       const attemptCount = existing.rowCount ? Number(existing.rows[0].attempt_count) + 1 : 1;
       const exhausted = attemptCount >= maxAttempts;
-      const delayMs = Math.min(maxDelayMs, baseMs * (2 ** (attemptCount - 1)));
+      const baseDelayMs = Math.min(maxDelayMs, baseMs * (2 ** (attemptCount - 1)));
+      const jitterMs = Math.floor(Math.random() * Math.max(1, Math.min(baseMs, Math.floor(baseDelayMs * 0.15))));
+      const delayMs = Math.min(maxDelayMs, baseDelayMs + (maxDelayMs > baseDelayMs ? jitterMs : 0));
       const nextAttemptAt = new Date(new Date(now).getTime() + delayMs);
       let row;
       if (existing.rowCount) {

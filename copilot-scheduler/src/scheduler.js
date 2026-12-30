@@ -9,7 +9,9 @@ function schedulingGroupOf(copilot) {
   return copilot?.copilotId || '';
 }
 
-function pickFairEligible(eligible, groupById, occupiedGroups) {
+const YIELDING_PAUSE_REASONS = new Set(['round_robin_quantum_expired', 'preparation_yield']);
+
+function pickFairEligible(eligible, groupById, occupiedGroups, { lastServedAtByGroup = new Map(), activeQuantumGroups = new Set() } = {}) {
   if (!eligible.length) return null;
   const waitingGroups = new Set(eligible.map((entry) => groupById.get(entry.copilotId)));
   const yielded = new Set();
@@ -21,13 +23,45 @@ function pickFairEligible(eligible, groupById, occupiedGroups) {
       const group = groupById.get(entry.copilotId);
       const foreignWaiting = [...waitingGroups].some((item) => item !== group);
       if (foreignWaiting && entry.copilot?.status === 'paused' &&
-          entry.copilot?.pauseReason === 'round_robin_quantum_expired') {
+          YIELDING_PAUSE_REASONS.has(entry.copilot?.pauseReason)) {
         yielded.add(group);
       }
     }
   }
-  const preferred = eligible.filter((entry) => !yielded.has(groupById.get(entry.copilotId)));
-  return preferred[0] || eligible[0];
+  const notYielded = eligible.filter((entry) => !yielded.has(groupById.get(entry.copilotId)));
+  const pool = notYielded.length ? notYielded : eligible;
+  // If a non-yielded scheduling group is mid-quantum after a sibling finished
+  // discovery early, allow its next sibling to finish the remaining parent turn.
+  const continuing = pool.filter((entry) => activeQuantumGroups.has(groupById.get(entry.copilotId)));
+  if (continuing.length) {
+    return continuing.sort((a, b) =>
+      (Number.isFinite(a.position) ? a.position : Number.MAX_SAFE_INTEGER) -
+      (Number.isFinite(b.position) ? b.position : Number.MAX_SAFE_INTEGER))[0];
+  }
+  if (pool.length === 1) return pool[0];
+  // Choose the least-recently-served scheduling group first (never-served = 0)
+  // so neither a parent with many children nor continuous healthy arrivals can
+  // starve an eligible retrying Copilot or another parent. At equal recency,
+  // prefer non-retrying work before retrying work, then FIFO queue position.
+  let best = pool[0];
+  let bestServed = lastServedAtByGroup.get(groupById.get(best.copilotId)) || 0;
+  let bestRetrying = best.copilot?.status === 'retrying' ? 1 : 0;
+  let bestPos = Number.isFinite(best.position) ? best.position : Number.MAX_SAFE_INTEGER;
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const served = lastServedAtByGroup.get(groupById.get(candidate.copilotId)) || 0;
+    const retrying = candidate.copilot?.status === 'retrying' ? 1 : 0;
+    const pos = Number.isFinite(candidate.position) ? candidate.position : Number.MAX_SAFE_INTEGER;
+    if (served < bestServed ||
+        (served === bestServed && retrying < bestRetrying) ||
+        (served === bestServed && retrying === bestRetrying && pos < bestPos)) {
+      best = candidate;
+      bestServed = served;
+      bestRetrying = retrying;
+      bestPos = pos;
+    }
+  }
+  return best;
 }
 
 function ms(value) {
@@ -256,21 +290,45 @@ function createScheduler({
       resourceManager.resourcesPerPipeline
     );
 
+    const lastServedAtByGroup = typeof repository.getLastServedByGroup === 'function'
+      ? await repository.getLastServedByGroup()
+      : new Map();
+    const activeQuantumGroups = typeof repository.getActiveQuantumGroups === 'function'
+      ? await repository.getActiveQuantumGroups(nowDate)
+      : new Set();
+    const fairnessContext = { lastServedAtByGroup, activeQuantumGroups };
+
     if (eligible.length && availability.available) {
-      const next = pickFairEligible(eligible, groupById, occupiedGroups);
+      const next = pickFairEligible(eligible, groupById, occupiedGroups, fairnessContext);
       const acquired = await acquireSlotFor(
         next.copilot,
         availability.slotKey,
         nowDate,
         next.copilot.status === 'paused' ? 'round_robin_resume' : 'scheduled_round_robin'
       );
-      if (acquired) actions.push(acquired);
+      if (acquired) {
+        logger?.info?.({
+          service: 'copilot-scheduler',
+          eventCategory: 'scheduling',
+          operation: 'lease_acquired',
+          copilotId: acquired.copilotId,
+          parentSchedulingGroup: groupById.get(acquired.copilotId) || acquired.copilotId,
+          leaseId: acquired.leaseId,
+          slotKey: acquired.slotKey,
+          previousStatus: next.copilot.status,
+          newStatus: 'running',
+          reason: acquired.reason,
+          eligibleCount: eligible.length,
+          lastServedAt: lastServedAtByGroup.get(groupById.get(acquired.copilotId)) || 0
+        }, 'Scheduling lease acquired via fair selection');
+        actions.push(acquired);
+      }
       await repository.incrementCounter('scheduler_ticks', 1, { now: nowDate });
       return { leader: true, actions, availability, eligibleCount: eligible.length };
     }
 
     if (eligible.length && !availability.available && availability.reason === 'MEMORY_PRESSURE') {
-      const head = pickFairEligible(eligible, groupById, occupiedGroups);
+      const head = pickFairEligible(eligible, groupById, occupiedGroups, fairnessContext);
       if (head.copilot.status === 'queued') {
         await repository.transitionCopilot(head.copilotId, 'waiting_for_resources', {
           reason: 'memory_pressure',
@@ -298,9 +356,69 @@ function createScheduler({
     // same group do not count as another Copilot and do not end a quantum.
     for (const lease of leases) {
       if (lease.state !== 'active') continue;
-      if (ms(lease.quantumExpiresAt) > nowDate.getTime()) continue;
+      const executionStartedAt = lease.resources?.executionStartedAt || null;
+      const isPreparing = lease.resources?.phase === 'preparation' && !executionStartedAt;
+      const preparationStartedAt = lease.resources?.preparationStartedAt || lease.acquiredAt || null;
       const holderGroup = groupById.get(lease.copilotId);
       const waiter = eligible.find((entry) => groupById.get(entry.copilotId) !== holderGroup);
+      if (isPreparing) {
+        const preparationDurationMs = preparationStartedAt
+          ? Math.max(0, nowDate.getTime() - ms(preparationStartedAt))
+          : 0;
+        const remainingQuantumMs = Number.isFinite(Number(lease.resources?.remainingQuantumMs))
+          ? Math.max(0, Number(lease.resources.remainingQuantumMs))
+          : config.quantumMs;
+        // Preparation never consumes the scraping quantum. If another group is
+        // waiting and preparation has lasted at least a full quantum without
+        // starting M04 execution, cooperatively yield the Maps slot while
+        // preserving the full remaining execution budget and checkpoints.
+        if (waiter && preparationDurationMs >= config.quantumMs) {
+          logger?.info?.({
+            copilotId: lease.copilotId,
+            leaseId: lease.leaseId,
+            holderSchedulingGroup: holderGroup,
+            waitingCopilotId: waiter.copilotId,
+            preparationStartedAt,
+            preparationDurationMs,
+            preparationStage: lease.resources?.preparationStage || 'preparation',
+            remainingQuantumMs,
+            reason: 'preparation_yield'
+          }, 'Preparation exceeded quantum duration while another group waits; yielding Maps slot without consuming execution quantum');
+          const marked = await repository.markLeaseReleasing({
+            leaseId: lease.leaseId,
+            reason: 'preparation_yield',
+            details: {
+              waitingCopilotId: waiter.copilotId,
+              waitingSchedulingGroup: groupById.get(waiter.copilotId),
+              holderSchedulingGroup: holderGroup,
+              preparationStartedAt,
+              preparationDurationMs,
+              preparationStage: lease.resources?.preparationStage || 'preparation',
+              remainingQuantumMs
+            },
+            now: nowDate
+          });
+          if (marked) {
+            await repository.incrementCounter('preemptions_requested', 1, { now: nowDate });
+            actions.push({
+              type: 'preparation_yield_requested',
+              copilotId: lease.copilotId,
+              leaseId: lease.leaseId,
+              waitingCopilotId: waiter.copilotId
+            });
+          }
+          break;
+        }
+        continue;
+      }
+      if (ms(lease.quantumExpiresAt) > nowDate.getTime()) continue;
+      const executionElapsedMs = executionStartedAt
+        ? Math.max(0, nowDate.getTime() - ms(executionStartedAt))
+        : 0;
+      const preparationDurationMs = Number.isFinite(Number(lease.resources?.preparationDurationMs))
+        ? Number(lease.resources.preparationDurationMs)
+        : (preparationStartedAt ? Math.max(0, nowDate.getTime() - ms(preparationStartedAt)) : 0);
+      const remainingQuantumMs = Math.max(0, ms(lease.quantumExpiresAt) - nowDate.getTime());
       if (waiter) {
         const [stages, businesses, leadMembers] = await Promise.all([
           repository.getStages(lease.copilotId),
@@ -311,11 +429,12 @@ function createScheduler({
           status: stage.status, externalId: stage.externalId || null,
           metrics: stage.metrics || {}, lastError: stage.lastError || null
         }]));
-        const executionStartedAt = lease.resources?.executionStartedAt || null;
         logger?.info?.({ copilotId: lease.copilotId, leaseId: lease.leaseId,
           holderSchedulingGroup: holderGroup, waitingCopilotId: waiter.copilotId,
           quantumStartedAt: lease.quantumStartedAt, quantumExpiresAt: lease.quantumExpiresAt,
-          leaseAcquiredAt: lease.acquiredAt, executionStartedAt,
+          leaseAcquiredAt: lease.acquiredAt, preparationStartedAt, preparationDurationMs,
+          executionStartedAt, executionElapsedMs, remainingQuantumMs,
+          reason: 'round_robin_quantum_expired',
           businesses, leadMembers, stages: stageState },
         'Parent quantum expired; recording discovery and extraction progress before cooperative release');
         const marked = await repository.markLeaseReleasing({
@@ -327,7 +446,9 @@ function createScheduler({
             waitingCopilotId: waiter.copilotId,
             waitingSchedulingGroup: groupById.get(waiter.copilotId),
             holderSchedulingGroup: holderGroup,
-            executionStartedAt, businesses, leadMembers, stages: stageState
+            preparationStartedAt, preparationDurationMs,
+            executionStartedAt, executionElapsedMs, remainingQuantumMs,
+            businesses, leadMembers, stages: stageState
           },
           now: nowDate
         });

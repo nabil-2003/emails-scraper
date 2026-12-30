@@ -365,3 +365,181 @@ test('paused parent stops existing children even when its target audience is mal
   assert.equal(harness.scheduler.calls.register.length, children.length);
   assert.equal(harness.scheduler.calls.resume.length, 0);
 });
+
+test('deliverDue interleaves due batches across competing parents in round-robin order', async () => {
+  const submitted = [];
+  const harness = createHarness({
+    copilots: [
+      { id: 1, status: 'running', targetAudience: { searchQuery: 'Bakery', locations: [{ country: 'NL' }] } },
+      { id: 2, status: 'running', targetAudience: { searchQuery: 'Bakery', locations: [{ country: 'FR' }] } }
+    ]
+  });
+  await harness.service.tick();
+  const children1 = await harness.repository.listChildren('1');
+  const children2 = await harness.repository.listChildren('2');
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const mkCand = (ext, childId, idx) => ({
+    externalId: ext, childId, businessId: `${ext}-b${idx}`, emailId: `${ext}-e${idx}`,
+    dedupeKey: `${ext}-k${idx}`, companyName: `Co ${ext}-${idx}`, email: `a${idx}@ex${ext}.test`,
+    payload: { companyName: `Co ${ext}-${idx}`, email: `a${idx}@ex${ext}.test` }, now
+  });
+  const c1a = (await harness.repository.insertCandidate(mkCand('1', children1[0].childId, 1))).candidate;
+  const c1b = (await harness.repository.insertCandidate(mkCand('1', children1[0].childId, 2))).candidate;
+  const c2a = (await harness.repository.insertCandidate(mkCand('2', children2[0].childId, 1))).candidate;
+  await harness.repository.createBatch({ externalId: '1', candidates: [c1a], now });
+  await harness.repository.createBatch({ externalId: '1', candidates: [c1b], now });
+  await harness.repository.createBatch({ externalId: '2', candidates: [c2a], now });
+
+  harness.service = require('../src/service').createService({
+    repository: harness.repository,
+    remote: {
+      listCopilots: async () => ({ data: [] }),
+      getStatus: async () => ({ status: 'running' }),
+      markRunning: async () => ({}),
+      markComplete: async () => ({}),
+      submitLeads: async (ext, leads) => {
+        submitted.push(ext);
+        return { imported: leads.length, duplicates: 0 };
+      }
+    },
+    scheduler: { getCopilot: async () => ({ status: 'running' }), listLeads: async () => ({ items: [] }) },
+    config: harness.config || { enabled: true, deliveryBatchSize: 100, retryBaseMs: 1000, retryMaxDelayMs: 10000, statusPollIntervalMs: 60000, leadPagesPerTick: 1, leadPageSize: 100, includeSocial: false },
+    clock: () => now
+  });
+  await harness.service.tick();
+  assert.deepEqual(submitted, ['1', '2', '1']);
+});
+
+test('permanent 400 delivery error marks batch failed without retrying forever', async () => {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const harness = createHarness({
+    copilots: [{ id: 10, status: 'running', targetAudience: { searchQuery: 'Clinic', locations: [{ country: 'DE' }] } }]
+  });
+  await harness.service.tick();
+  const children = await harness.repository.listChildren('10');
+  const cand = (await harness.repository.insertCandidate({
+    externalId: '10', childId: children[0].childId, businessId: 'b1', emailId: 'e1',
+    dedupeKey: 'k1', companyName: 'Clinic A', email: 'info@clinica.test',
+    payload: { companyName: 'Clinic A', email: 'info@clinica.test' }, now
+  })).candidate;
+  const batch = await harness.repository.createBatch({ externalId: '10', candidates: [cand], now });
+  const { DependencyError } = require('../src/errors');
+  const svc = require('../src/service').createService({
+    repository: harness.repository,
+    remote: {
+      listCopilots: async () => ({ data: [] }),
+      getStatus: async () => ({ status: 'running' }),
+      markRunning: async () => ({}),
+      markComplete: async () => ({}),
+      submitLeads: async () => {
+        throw new DependencyError('bad payload', { code: 'DEPENDENCY_HTTP', statusCode: 400, retryable: false, details: { status: 400 } });
+      }
+    },
+    scheduler: { getCopilot: async () => ({ status: 'running' }), listLeads: async () => ({ items: [] }) },
+    config: { enabled: true, deliveryBatchSize: 100, retryBaseMs: 1000, retryMaxDelayMs: 10000, statusPollIntervalMs: 60000, leadPagesPerTick: 1, leadPageSize: 100, includeSocial: false },
+    clock: () => now
+  });
+  await svc.tick();
+  const saved = harness.repository.state.batches.get(batch.batchId);
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.error.category, 'permanent');
+  assert.ok(harness.repository.state.anomalies.some(a => a.code === 'delivery_permanent_failure'));
+});
+
+test('ambiguous timeout preserves batch identity and records delivery_ambiguous_timeout anomaly', async () => {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const harness = createHarness({
+    copilots: [{ id: 11, status: 'running', targetAudience: { searchQuery: 'Clinic', locations: [{ country: 'ES' }] } }]
+  });
+  await harness.service.tick();
+  const children = await harness.repository.listChildren('11');
+  const cand = (await harness.repository.insertCandidate({
+    externalId: '11', childId: children[0].childId, businessId: 'b1', emailId: 'e1',
+    dedupeKey: 'k1', companyName: 'Clinic B', email: 'info@clinicb.test',
+    payload: { companyName: 'Clinic B', email: 'info@clinicb.test' }, now
+  })).candidate;
+  const batch = await harness.repository.createBatch({ externalId: '11', candidates: [cand], now });
+  const { DependencyError } = require('../src/errors');
+  const svc = require('../src/service').createService({
+    repository: harness.repository,
+    remote: {
+      listCopilots: async () => ({ data: [] }),
+      getStatus: async () => ({ status: 'running' }),
+      markRunning: async () => ({}),
+      markComplete: async () => ({}),
+      submitLeads: async () => {
+        throw new DependencyError('request timed out', { code: 'DEPENDENCY_TIMEOUT', statusCode: 504, retryable: true, details: { status: 504 } });
+      }
+    },
+    scheduler: { getCopilot: async () => ({ status: 'running' }), listLeads: async () => ({ items: [] }) },
+    config: { enabled: true, deliveryBatchSize: 100, retryBaseMs: 1000, retryMaxDelayMs: 10000, statusPollIntervalMs: 60000, leadPagesPerTick: 1, leadPageSize: 100, includeSocial: false },
+    clock: () => now
+  });
+  await svc.tick();
+  const saved = harness.repository.state.batches.get(batch.batchId);
+  assert.equal(saved.status, 'retry');
+  assert.equal(saved.error.ambiguous, true);
+  assert.equal(saved.error.category, 'ambiguous');
+  assert.ok(harness.repository.state.anomalies.some(a => a.code === 'delivery_ambiguous_timeout'));
+});
+
+test('remote client preserves actual HTTP status and classifies 408/504/ETIMEDOUT as DEPENDENCY_TIMEOUT', async () => {
+  const { createRemoteClient } = require('../src/client');
+  const client504 = createRemoteClient({
+    config: { baseUrl: 'http://mock', apiKey: 'secret', requestTimeoutMs: 1000 },
+    fetchImpl: async () => ({ status: 504, text: async () => JSON.stringify({ message: 'gateway timeout' }) })
+  });
+  await assert.rejects(client504.submitLeads('1', []), error => error.code === 'DEPENDENCY_TIMEOUT' && error.statusCode === 504 && error.retryable === true);
+
+  const client408 = createRemoteClient({
+    config: { baseUrl: 'http://mock', apiKey: 'secret', requestTimeoutMs: 1000 },
+    fetchImpl: async () => ({ status: 408, text: async () => JSON.stringify({ message: 'timeout' }) })
+  });
+  await assert.rejects(client408.submitLeads('1', []), error => error.code === 'DEPENDENCY_TIMEOUT' && error.statusCode === 408 && error.retryable === true);
+
+  const clientNet = createRemoteClient({
+    config: { baseUrl: 'http://mock', apiKey: 'secret', requestTimeoutMs: 1000 },
+    fetchImpl: async () => { const e = new Error('timed out'); e.code = 'ETIMEDOUT'; throw e; }
+  });
+  await assert.rejects(clientNet.submitLeads('1', []), error => error.code === 'DEPENDENCY_TIMEOUT' && error.statusCode === 504 && error.retryable === true);
+});
+
+test('delivery acknowledgement log includes batchAgeMs, dueBatchCount, durationMs and classification', async () => {
+  const logs = [];
+  const createdAt = new Date('2026-01-01T00:00:00.000Z');
+  const now = new Date('2026-01-01T00:00:15.000Z');
+  const harness = createHarness({
+    copilots: [{ id: 12, status: 'running', targetAudience: { searchQuery: 'Clinic', locations: [{ country: 'NL' }] } }]
+  });
+  await harness.service.tick();
+  const children = await harness.repository.listChildren('12');
+  const cand = (await harness.repository.insertCandidate({
+    externalId: '12', childId: children[0].childId, businessId: 'b1', emailId: 'e1',
+    dedupeKey: 'k1', companyName: 'Clinic C', email: 'info@clinicc.test',
+    payload: { companyName: 'Clinic C', email: 'info@clinicc.test' }, now: createdAt
+  })).candidate;
+  await harness.repository.createBatch({ externalId: '12', candidates: [cand], now: createdAt });
+  const svc = require('../src/service').createService({
+    repository: harness.repository,
+    remote: {
+      listCopilots: async () => ({ data: [] }),
+      getStatus: async () => ({ status: 'running' }),
+      markRunning: async () => ({}),
+      markComplete: async () => ({}),
+      submitLeads: async (_ext, leads) => ({ imported: leads.length, duplicates: 0 })
+    },
+    scheduler: { getCopilot: async () => ({ status: 'running' }), listLeads: async () => ({ items: [] }) },
+    config: { enabled: true, deliveryBatchSize: 100, retryBaseMs: 1000, retryMaxDelayMs: 10000, statusPollIntervalMs: 60000, leadPagesPerTick: 1, leadPageSize: 100, includeSocial: false },
+    clock: () => now,
+    logger: { info: (fields, msg) => logs.push({ fields, msg }), warn: () => {}, error: () => {}, debug: () => {} }
+  });
+  await svc.tick();
+  const ack = logs.find(entry => entry.fields?.classification === 'acknowledged');
+  assert.ok(ack);
+  assert.equal(ack.fields.service, 'email-copilot');
+  assert.equal(ack.fields.eventCategory, 'delivery');
+  assert.equal(ack.fields.batchAgeMs, 15000);
+  assert.equal(ack.fields.dueBatchCount, 1);
+  assert.equal(ack.fields.imported, 1);
+  assert.equal(typeof ack.fields.durationMs, 'number');
+});

@@ -241,6 +241,98 @@ test('country pipeline schedules M06/M07 progressively while M04 country executi
   assert.equal(detail.completion.safe, false);
 });
 
+test('transient dependency error classification distinguishes permanent, transient, ambiguous and ownership', () => {
+  const { classifyError } = require('../src/pipeline');
+  const { DependencyError } = require('../src/errors');
+
+  const permanent = classifyError(new DependencyError('bad request', {
+    service: 'search-planner', statusCode: 400, dependsOnCode: 'INVALID_INPUT', retryable: false
+  }));
+  assert.equal(permanent.category, 'permanent');
+  assert.equal(permanent.retryable, false);
+
+  const transient503 = classifyError(new DependencyError('unavailable', {
+    service: 'maps-worker', statusCode: 503, dependsOnCode: 'DEPENDENCY_UNAVAILABLE', retryable: true
+  }));
+  assert.equal(transient503.category, 'transient');
+  assert.equal(transient503.retryable, true);
+
+  const ambiguous = classifyError(new DependencyError('timed out', {
+    service: 'maps-worker', statusCode: 504, dependsOnCode: 'DEPENDENCY_TIMEOUT', retryable: true
+  }));
+  assert.equal(ambiguous.category, 'ambiguous');
+  assert.equal(ambiguous.retryable, true);
+
+  const ownership = classifyError(new DependencyError('busy', {
+    service: 'maps-worker', statusCode: 409, dependsOnCode: 'WORKER_BUSY', retryable: true
+  }));
+  assert.equal(ownership.category, 'ownership');
+  assert.equal(ownership.retryable, true);
+});
+
+test('transient dependency timeouts defer recovery instead of permanently failing a Copilot', async () => {
+  const clock = createFixedClock('2026-01-01T00:00:00.000Z');
+  const config = testConfig({ maxRetries: 2, retryBaseMs: 1000, retryMaxDelayMs: 5000 });
+  const { service, clients, repository } = createTestService({ clock, config });
+  const { DependencyError } = require('../src/errors');
+  const originalDiscover = clients.geographic.discoverCity;
+  clients.geographic.discoverCity = async () => {
+    throw new DependencyError('geo timeout', {
+      service: 'geographic-discovery', statusCode: 504,
+      dependsOnCode: 'DEPENDENCY_TIMEOUT', retryable: true
+    });
+  };
+  const copilot = await service.registerCopilot({
+    country: 'MA', city: 'Casablanca', keyword: 'dentist'
+  });
+
+  // Attempt 1 -> retrying
+  await service.tick({ now: now(clock), reason: 'attempt-1' });
+  let detail = await service.getCopilotDetail(copilot.copilotId);
+  assert.notEqual(detail.status, 'failed');
+
+  // Attempt 2 (exhausts maxRetries) -> deferred recovery, NOT permanent failure
+  clock.advance(10000);
+  await service.tick({ now: now(clock), reason: 'attempt-2' });
+  detail = await service.getCopilotDetail(copilot.copilotId);
+  assert.notEqual(detail.status, 'failed');
+  const geoStage = await repository.getStage(copilot.copilotId, 'geographic');
+  assert.equal(geoStage.status, 'waiting_for_dependencies');
+  assert.equal(geoStage.checkpoint.recoveryDeferred, true);
+
+  // Dependency recovers -> Copilot resumes and progresses without losing checkpoints.
+  clients.geographic.discoverCity = originalDiscover;
+  clock.advance(10000);
+  await service.tick({ now: now(clock), reason: 'recovered' });
+  detail = await service.getCopilotDetail(copilot.copilotId);
+  assert.notEqual(detail.status, 'failed');
+});
+
+test('permanent HTTP 400 error transitions stage to failed immediately without retry loop', async () => {
+  const clock = createFixedClock('2026-01-01T00:00:00.000Z');
+  const config = testConfig({ maxRetries: 5, retryBaseMs: 1000, retryMaxDelayMs: 5000 });
+  const { service, clients, repository } = createTestService({ clock, config });
+  const { DependencyError } = require('../src/errors');
+  let callCount = 0;
+  clients.geographic.discoverCity = async () => {
+    callCount += 1;
+    throw new DependencyError('invalid city', {
+      service: 'geographic-discovery', statusCode: 400,
+      dependsOnCode: 'INVALID_REQUEST', retryable: false
+    });
+  };
+  const copilot = await service.registerCopilot({
+    country: 'MA', city: 'Casablanca', keyword: 'dentist'
+  });
+
+  await service.tick({ now: now(clock), reason: 'permanent' });
+  assert.equal(callCount, 1);
+  const geoStage = await repository.getStage(copilot.copilotId, 'geographic');
+  assert.equal(geoStage.status, 'failed');
+  assert.equal(geoStage.lastError.category, 'permanent');
+  assert.equal(geoStage.lastError.code, 'INVALID_REQUEST');
+});
+
 test('retryable stage failures use persisted exponential backoff and fail only after retries are exhausted', async () => {
   const clock = createFixedClock('2026-01-01T00:00:00.000Z');
   const config = testConfig({ maxRetries: 2, retryBaseMs: 1000, retryMaxDelayMs: 10000 });

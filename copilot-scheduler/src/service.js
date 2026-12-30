@@ -143,7 +143,11 @@ function createService({
 
   async function applyEnrichmentResult(copilot, result, now) {
     const current = await repository.getCopilot(copilot.copilotId);
-    if (current?.userPaused || current?.cancelRequested || result.status === 'paused') return;
+    if (!current || current.userPaused || current.cancelRequested ||
+        ['pausing', 'paused', 'cancelled'].includes(current.status) ||
+        result.status === 'paused') {
+      return;
+    }
     if (result.status === 'completed') {
       await repository.transitionCopilot(copilot.copilotId, 'completed', {
         reason: result.completionReason, patch: { completionType: result.completionType,
@@ -525,7 +529,7 @@ function createService({
       for (const copilot of page.items) {
         if (enrichmentStopping) break;
         if (copilot.userPaused || copilot.cancelRequested || pipelineBusy.has(copilot.copilotId)) continue;
-        if (!['queued', 'running', 'pausing', 'paused', 'draining', 'retrying', 'waiting_for_resources', 'waiting_for_dependencies'].includes(copilot.status)) continue;
+        if (!['queued', 'running', 'paused', 'draining', 'retrying', 'waiting_for_resources', 'waiting_for_dependencies'].includes(copilot.status)) continue;
         if (copilot.status === 'paused' && copilot.blockingReason) continue;
         if (copilot.retryAfter && new Date(copilot.retryAfter).getTime() > now.getTime()) continue;
         pipelineBusy.add(copilot.copilotId);
@@ -988,9 +992,15 @@ function createService({
       );
     }
     if (copilot.status === 'pausing') {
-      await repository.updateCopilot(copilotId, { userPaused: true }, { now: clock.now() });
-      await pipeline.pauseExternalWork(copilot, clock.now());
-      return { ...copilot, accepted: true };
+      const now = clock.now();
+      const updated = await repository.updateCopilot(copilotId, {
+        userPaused: true,
+        pauseReason: 'user_pause'
+      }, { now });
+      logger?.info?.({ copilotId, status: updated?.status || 'pausing', decision: 'pause_idempotent_while_pausing' },
+        'Pause request updated existing pausing Copilot');
+      await pipeline.pauseExternalWork(updated || copilot, now);
+      return { ...(updated || copilot), accepted: true };
     }
     if (copilot.status === 'paused' && copilot.userPaused) {
       await repository.removeFromQueue(copilotId);
@@ -1093,6 +1103,10 @@ function createService({
     });
     await repository.enqueueCopilot(copilotId, { now });
     await repository.incrementCounter('copilots_resumed', 1, { now });
+    logger?.info?.({
+      copilotId, previousStatus: copilot.status, status: updated?.status || 'queued',
+      decision: 'resume_confirmed'
+    }, 'Copilot resumed and re-enqueued from persisted checkpoints');
     return { ...updated, accepted: true };
   }
 

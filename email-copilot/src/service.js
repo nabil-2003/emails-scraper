@@ -15,8 +15,34 @@ function statusOf(value) {
 }
 
 function backoff(attempt, config) {
-  const delay = Math.min(config.retryMaxDelayMs, config.retryBaseMs * (2 ** Math.max(0, attempt - 1)));
-  return delay;
+  const baseDelay = Math.min(config.retryMaxDelayMs, config.retryBaseMs * (2 ** Math.max(0, attempt - 1)));
+  if (config.retryMaxDelayMs <= baseDelay) return baseDelay;
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.min(config.retryBaseMs, Math.floor(baseDelay * 0.15))));
+  return Math.min(config.retryMaxDelayMs, baseDelay + jitter);
+}
+
+function roundRobinByExternalId(batches) {
+  if (batches.length <= 1) return batches;
+  const buckets = new Map();
+  for (const batch of batches) {
+    if (!buckets.has(batch.externalId)) buckets.set(batch.externalId, []);
+    buckets.get(batch.externalId).push(batch);
+  }
+  const queues = [...buckets.values()];
+  const ordered = [];
+  let index = 0;
+  for (;;) {
+    let added = false;
+    for (const queue of queues) {
+      if (index < queue.length) {
+        ordered.push(queue[index]);
+        added = true;
+      }
+    }
+    if (!added) break;
+    index += 1;
+  }
+  return ordered;
 }
 
 function createService({
@@ -388,13 +414,19 @@ function createService({
   }
 
   async function deliverDue(now) {
-    const batches = await repository.listDueBatches(now);
+    const batches = roundRobinByExternalId(await repository.listDueBatches(now));
     for (const batch of batches) {
       const parent = await repository.getExternalCopilot(batch.externalId);
       if (parent?.remoteStoppedAt) continue;
       const leads = batch.requestBody?.leads || [];
+      const attempt = batch.attempt + 1;
+      const batchAgeMs = batch.createdAt
+        ? Math.max(0, now.getTime() - new Date(batch.createdAt).getTime())
+        : null;
+      const startedAt = Date.now();
       try {
         const response = await remote.submitLeads(batch.externalId, leads);
+        const durationMs = Date.now() - startedAt;
         const result = acknowledgement(leads.length, response);
         if (result.accounted) {
           await repository.saveBatchResult(batch.batchId, {
@@ -405,9 +437,15 @@ function createService({
             duplicates: result.duplicates,
             candidateStatus: 'acknowledged'
           }, now);
-          logger?.info?.({ externalId: batch.externalId, batchId: batch.batchId,
-            submitted: leads.length, imported: result.imported, duplicates: result.duplicates },
-          'EmailCopilot lead batch acknowledged');
+          logger?.info?.({
+            service: 'email-copilot',
+            eventCategory: 'delivery',
+            externalId: batch.externalId, batchId: batch.batchId,
+            attempt, durationMs, batchAgeMs, dueBatchCount: batches.length,
+            submitted: leads.length,
+            imported: result.imported, duplicates: result.duplicates,
+            classification: 'acknowledged'
+          }, 'EmailCopilot lead batch acknowledged');
         } else {
           await repository.saveBatchResult(batch.batchId, {
             countAttempt: true,
@@ -415,9 +453,15 @@ function createService({
             responseBody: response,
             imported: result.imported,
             duplicates: result.duplicates,
-            error: { reason: result.reason },
+            error: { reason: result.reason, category: 'partial' },
             candidateStatus: 'held_partial'
           }, now);
+          logger?.warn?.({
+            externalId: batch.externalId, batchId: batch.batchId,
+            attempt, durationMs, submitted: leads.length,
+            imported: result.imported, duplicates: result.duplicates,
+            classification: 'partial', reason: result.reason
+          }, 'EmailCopilot lead batch partially acknowledged; held for reconciliation');
           await anomaly({
             externalId: batch.externalId,
             code: 'delivery_partial',
@@ -427,19 +471,77 @@ function createService({
           });
         }
       } catch (error) {
-        const attempt = batch.attempt + 1;
+        const durationMs = Date.now() - startedAt;
+        const isPermanent = error.retryable === false;
+        const isAmbiguous = error.code === 'DEPENDENCY_TIMEOUT' ||
+          error.statusCode === 408 || error.statusCode === 504 ||
+          error.details?.status === 408 || error.details?.status === 504;
+        if (isPermanent) {
+          await repository.saveBatchResult(batch.batchId, {
+            countAttempt: true,
+            status: 'failed',
+            error: {
+              message: error.message,
+              code: error.code || 'delivery_permanent_error',
+              statusCode: error.statusCode || error.details?.status || null,
+              category: 'permanent'
+            },
+            candidateStatus: 'failed'
+          }, now);
+          logger?.error?.({
+            externalId: batch.externalId, batchId: batch.batchId,
+            attempt, durationMs, submitted: leads.length,
+            statusCode: error.statusCode || error.details?.status || null,
+            code: error.code || 'delivery_permanent_error',
+            classification: 'permanent_failure'
+          }, 'EmailCopilot lead batch failed permanently; will not retry');
+          await anomaly({
+            externalId: batch.externalId,
+            code: 'delivery_permanent_failure',
+            message: error.message,
+            details: {
+              batchId: batch.batchId,
+              attempt,
+              statusCode: error.statusCode || error.details?.status || null,
+              code: error.code || 'delivery_permanent_error'
+            },
+            now
+          });
+          continue;
+        }
         const next = new Date(now.getTime() + backoff(attempt, config));
+        const category = isAmbiguous ? 'ambiguous' : 'transient';
         await repository.saveBatchResult(batch.batchId, {
           countAttempt: true,
           status: 'retry',
-          error: { message: error.message, code: error.code || 'delivery_failed' },
+          error: {
+            message: error.message,
+            code: error.code || 'delivery_failed',
+            statusCode: error.statusCode || error.details?.status || null,
+            category,
+            ambiguous: isAmbiguous
+          },
           nextAttemptAt: next
         }, now);
+        logger?.warn?.({
+          externalId: batch.externalId, batchId: batch.batchId,
+          attempt, durationMs, submitted: leads.length,
+          statusCode: error.statusCode || error.details?.status || null,
+          code: error.code || 'delivery_failed',
+          classification: category,
+          ambiguous: isAmbiguous,
+          nextAttemptAt: next.toISOString()
+        }, isAmbiguous
+          ? 'EmailCopilot lead batch timed out with ambiguous acknowledgement; scheduling retry preserving batch identity'
+          : 'EmailCopilot lead batch delivery failed transiently; scheduling retry');
         await anomaly({
           externalId: batch.externalId,
-          code: 'delivery_retry',
+          code: isAmbiguous ? 'delivery_ambiguous_timeout' : 'delivery_retry',
           message: error.message,
-          details: { batchId: batch.batchId, attempt, nextAttemptAt: next.toISOString() },
+          details: {
+            batchId: batch.batchId, attempt, category, ambiguous: isAmbiguous,
+            nextAttemptAt: next.toISOString()
+          },
           now
         });
       }
@@ -485,10 +587,22 @@ function createService({
         continue;
       }
       const blocking = await repository.countBlockingDeliveries(parent.externalId);
-      if (blocking.candidates || blocking.batches) continue;
+      if (blocking.candidates || blocking.batches) {
+        logger?.debug?.({
+          externalId: parent.externalId,
+          blockingCandidates: blocking.candidates,
+          blockingBatches: blocking.batches,
+          decision: 'completion_deferred_pending_deliveries'
+        }, 'Parent completion deferred while deliveries remain pending or unresolved');
+        continue;
+      }
       try {
         await remote.markComplete(parent.externalId);
         await repository.patchExternal(parent.externalId, { announceComplete: true }, now);
+        logger?.info?.({
+          externalId: parent.externalId,
+          decision: 'completion_announced'
+        }, 'Parent completion announced after all processing and deliveries completed');
       } catch (error) {
         await anomaly({
           externalId: parent.externalId,

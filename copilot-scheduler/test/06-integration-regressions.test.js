@@ -258,3 +258,108 @@ test('inconsistent Maps ownership triggers reconciliation instead of blind heart
   const anomalies = await c.repository.listAnomalies(c.copilot.copilotId, { limit: 100, offset: 0 });
   assert.ok(anomalies.items.some(item => item.code === 'RUNTIME_STATE_INCONSISTENT'));
 });
+
+test('M08 never classifies a Copilot own plan as an orphaned foreign plan during releasing', async () => {
+  const c = await fixture();
+  const now = c.clock.now();
+  await c.repository.updateStage(c.copilot.copilotId, 'search_plan', {
+    status: 'completed', externalId: c.ids.plan
+  }, { now });
+  await c.repository.updateStage(c.copilot.copilotId, 'coverage', {
+    status: 'running', externalId: c.ids.coverage, checkpoint: { coverageMode: 'm05' }
+  }, { now });
+  // Simulate city_data.plans missing the planId while the search_plan stage owns it.
+  c.clientState.coverage.city_data = { plans: {} };
+  c.clientState.worker = { active: true, planId: c.ids.plan, status: 'running' };
+  let orphanCalled = false;
+  c.repository.orphanedScheduledPlan = async () => {
+    orphanCalled = true;
+    return c.copilot.copilotId;
+  };
+  const lease = { leaseId: 'own-release', releaseReason: 'round_robin_quantum_expired' };
+  const result = await c.pipeline.handleReleasing(c.copilot, lease, now);
+  assert.equal(orphanCalled, false);
+  assert.equal(result.status, 'finalized');
+  assert.equal(c.calls.filter(call => call.name === 'mapsWorker.pause').length, 1);
+});
+
+test('M08 passes excludeCopilotId and now to orphanedScheduledPlan and handles 409 conflicts safely', async () => {
+  const c = await fixture();
+  const now = c.clock.now();
+  await c.repository.updateStage(c.copilot.copilotId, 'search_plan', {
+    status: 'completed', externalId: c.ids.plan
+  }, { now });
+  c.clientState.worker = { active: false, planId: 'orphan-plan', status: 'paused' };
+  let captured = null;
+  c.repository.orphanedScheduledPlan = async (planId, opts) => {
+    captured = { planId, opts };
+    return 'other-copilot';
+  };
+  const { DependencyError } = require('../src/errors');
+  c.clients.mapsWorker.release = async () => {
+    throw new DependencyError('plan mismatch', {
+      service: 'maps-worker', statusCode: 409, dependsOnCode: 'PLAN_MISMATCH'
+    });
+  };
+  const lease = { leaseId: 'orphan-conflict', releaseReason: 'worker_ownership_reconciliation' };
+  const result = await c.pipeline.handleReleasing(c.copilot, lease, now);
+  assert.deepEqual(captured, {
+    planId: 'orphan-plan',
+    opts: { excludeCopilotId: c.copilot.copilotId, now }
+  });
+  assert.equal(result.reason, 'worker_plan_mismatch');
+});
+
+test('M08 orphanedScheduledPlan SQL protects releasing leases, matches checkpoints, and excludes caller', async () => {
+  const { CopilotSchedulerRepository } = require('../src/repository');
+  let capturedSql = '';
+  let capturedParams = null;
+  const repo = new CopilotSchedulerRepository({
+    query: async (sql, params) => {
+      capturedSql = sql;
+      capturedParams = params;
+      return { rows: [] };
+    }
+  });
+  const now = new Date('2026-12-30T00:00:00Z');
+  const result = await repo.orphanedScheduledPlan('plan-123', {
+    excludeCopilotId: 'copilot-self',
+    now
+  });
+  assert.equal(result, null);
+  assert.match(capturedSql, /state IN \('active', 'releasing'\)/);
+  assert.match(capturedSql, /checkpoint->>'planId'/);
+  assert.match(capturedSql, /checkpoint->>'coverageId'/);
+  assert.match(capturedSql, /s\.copilot_id <> \$2/);
+  assert.match(capturedSql, /COALESCE\(\$3::timestamptz, NOW\(\)\)/);
+  assert.deepEqual(capturedParams, ['plan-123', 'copilot-self', now]);
+});
+
+test('M08 startWorkerForPlan refuses to overwrite an inactive foreign plan and resumes own paused plan', async () => {
+  const c = await fixture();
+  const countryCopilot = { ...c.copilot, city: null };
+  const now = c.clock.now();
+  await c.repository.updateStage(countryCopilot.copilotId, 'search_plan', {
+    status: 'completed', externalId: c.ids.plan
+  }, { now });
+  await c.pipeline.setWorkState(countryCopilot.copilotId, { needsResume: true }, now);
+  const stages = Object.fromEntries((await c.repository.getStages(countryCopilot.copilotId)).map(s => [s.stage, s]));
+  c.clientState.plan = { ...(c.clientState.plan || {}), status: 'running', pendingJobs: 1, runningJobs: 0, failedJobs: 0 };
+  c.clientState.worker = { active: false, planId: 'other-plan', status: 'paused' };
+  await assert.rejects(
+    c.pipeline.performResume(countryCopilot, stages, now),
+    error => error.dependsOnCode === 'WORKER_BUSY'
+  );
+  assert.equal(c.calls.filter(call => call.name === 'mapsWorker.start').length, 0);
+
+  c.clientState.worker = { active: false, planId: c.ids.plan, status: 'paused' };
+  let resumed = false;
+  c.clients.mapsWorker.resume = async () => {
+    resumed = true;
+    c.clientState.worker = { active: true, planId: c.ids.plan, status: 'running' };
+    return c.clientState.worker;
+  };
+  await c.pipeline.performResume(countryCopilot, stages, now);
+  assert.equal(resumed, true);
+  assert.equal(c.calls.filter(call => call.name === 'mapsWorker.start').length, 0);
+});

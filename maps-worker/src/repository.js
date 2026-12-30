@@ -36,17 +36,23 @@ class MapsWorkerRepository {
          SELECT 1 FROM copilot_scheduler.scheduling_leases l
          JOIN copilot_scheduler.copilot_pipeline_stages s ON s.copilot_id = l.copilot_id
          WHERE l.state = 'active' AND l.lease_expires_at > NOW()
-           AND ((s.stage = 'search_plan' AND s.external_id = $1)
+           AND ((s.stage = 'search_plan'
+               AND (s.external_id = $1 OR s.checkpoint->>'planId' = $1))
              OR (s.stage = 'coverage' AND EXISTS (
                SELECT 1 FROM coverage_engine.zones z
-               WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1)))
+               WHERE (z.coverage_id::text = s.external_id
+                   OR z.coverage_id::text = s.checkpoint->>'coverageId')
+                 AND z.plan_id::text = $1)))
        ) AS authorized,
        EXISTS (
          SELECT 1 FROM copilot_scheduler.copilot_pipeline_stages s
-         WHERE (s.stage = 'search_plan' AND s.external_id = $1)
+         WHERE (s.stage = 'search_plan'
+             AND (s.external_id = $1 OR s.checkpoint->>'planId' = $1))
            OR (s.stage = 'coverage' AND EXISTS (
              SELECT 1 FROM coverage_engine.zones z
-             WHERE z.coverage_id::text = s.external_id AND z.plan_id::text = $1))
+             WHERE (z.coverage_id::text = s.external_id
+                 OR z.coverage_id::text = s.checkpoint->>'coverageId')
+               AND z.plan_id::text = $1))
        ) AS scheduled,
        EXISTS (SELECT 1 FROM search_planner.search_plans WHERE plan_id = $1::uuid) AS known_plan`,
       [planId]

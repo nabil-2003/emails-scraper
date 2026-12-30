@@ -25,10 +25,15 @@ function createHttp({ fetchImpl = globalThis.fetch, timeoutMs = 30000, secret = 
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (error) {
-      const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const errorCode = error?.code || error?.cause?.code || null;
+      const timeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' ||
+        errorCode === 'ETIMEDOUT' || errorCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+        errorCode === 'UND_ERR_BODY_TIMEOUT';
       throw new DependencyError(redact(`${method} ${url} failed: ${error.message}`, secret), {
         code: timeout ? 'DEPENDENCY_TIMEOUT' : 'DEPENDENCY_UNAVAILABLE',
-        retryable: true
+        statusCode: timeout ? 504 : 503,
+        retryable: true,
+        details: { errorCode }
       });
     }
     const text = await response.text();
@@ -38,10 +43,13 @@ function createHttp({ fetchImpl = globalThis.fetch, timeoutMs = 30000, secret = 
     }
     if (!accepted.includes(response.status)) {
       const message = parsed?.message || parsed?.error || `HTTP ${response.status}`;
+      const isTimeoutStatus = response.status === 408 || response.status === 504;
       throw new DependencyError(redact(`${method} ${url} returned ${response.status}: ${message}`, secret), {
-        code: response.status === 401 || response.status === 403 ? 'REMOTE_UNAUTHORIZED' : 'DEPENDENCY_HTTP',
-        statusCode: response.status >= 500 ? 502 : response.status,
-        retryable: response.status >= 500 || response.status === 429,
+        code: isTimeoutStatus
+          ? 'DEPENDENCY_TIMEOUT'
+          : (response.status === 401 || response.status === 403 ? 'REMOTE_UNAUTHORIZED' : 'DEPENDENCY_HTTP'),
+        statusCode: response.status,
+        retryable: response.status >= 500 || response.status === 429 || response.status === 408,
         details: { status: response.status }
       });
     }

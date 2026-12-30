@@ -156,6 +156,9 @@ test('fair round-robin rotates a preempted Copilot to the tail and resumes in or
   let queue = await service.getQueue();
   assert.deepEqual(queue.items.map((item) => item.copilotId), [b.copilotId, c.copilotId]);
 
+  const leaseA = await repository.getActiveLeaseForCopilot(a.copilotId);
+  await repository.markLeaseExecutionStarted({ leaseId: leaseA.leaseId, quantumMs: 600000, now: at(clock) });
+
   clock.advance(600000 + 1);
   await service.tick({ now: at(clock), reason: 'round_robin' });
 
