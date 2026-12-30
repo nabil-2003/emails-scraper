@@ -52,6 +52,11 @@ function createMemoryRepository() {
       if (patch.announceComplete) current.completedAnnouncedAt = now;
       if (patch.stop) current.remoteStoppedAt = now;
       if (patch.clearStop) current.remoteStoppedAt = null;
+      if (patch.quotaExhausted) current.quotaExhaustedAt = now;
+      if (patch.clearQuotaExhausted) current.quotaExhaustedAt = null;
+      if (Number.isInteger(patch.quotaLimit)) current.quotaLimit = patch.quotaLimit;
+      if (Number.isInteger(patch.quotaImported)) current.quotaImported = patch.quotaImported;
+      if (Number.isInteger(patch.quotaRemaining)) current.quotaRemaining = patch.quotaRemaining;
       if (patch.polled) current.lastStatusPollAt = now;
       if (patch.lastError) current.lastError = copy(patch.lastError);
       current.updatedAt = now;
@@ -156,6 +161,7 @@ function createMemoryRepository() {
         responseBody: null,
         imported: null,
         duplicates: null,
+        quotaRejected: null,
         error: null,
         nextAttemptAt: now,
         createdAt: now,
@@ -187,10 +193,22 @@ function createMemoryRepository() {
       batch.responseBody = patch.responseBody ? copy(patch.responseBody) : batch.responseBody;
       batch.imported = patch.imported ?? batch.imported;
       batch.duplicates = patch.duplicates ?? batch.duplicates;
+      batch.quotaRejected = patch.quotaRejected ?? batch.quotaRejected;
       batch.error = patch.error ? copy(patch.error) : batch.error;
       batch.nextAttemptAt = patch.nextAttemptAt || null;
       if (patch.status === 'acknowledged') batch.acknowledgedAt = now;
       batch.updatedAt = now;
+      if (patch.externalQuota) {
+        const current = state.externals.get(batch.externalId);
+        if (current) {
+          if (patch.externalQuota.quotaExhausted) current.quotaExhaustedAt = now;
+          if (patch.externalQuota.clearQuotaExhausted) current.quotaExhaustedAt = null;
+          if (Number.isInteger(patch.externalQuota.quotaLimit)) current.quotaLimit = patch.externalQuota.quotaLimit;
+          if (Number.isInteger(patch.externalQuota.quotaImported)) current.quotaImported = patch.externalQuota.quotaImported;
+          if (Number.isInteger(patch.externalQuota.quotaRemaining)) current.quotaRemaining = patch.externalQuota.quotaRemaining;
+          current.updatedAt = now;
+        }
+      }
       if (patch.candidateStatus) {
         for (const candidate of state.candidates.values()) {
           if (candidate.batchId === batchId) candidate.status = patch.candidateStatus;

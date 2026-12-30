@@ -1,21 +1,111 @@
 'use strict';
 
 const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const START_STATUSES = new Set(['active', 'running']);
 
-function createMockEmailCopilot({ apiKey = 'test-key', copilots = [], now = () => new Date() } = {}) {
+function createMockEmailCopilot({
+  apiKey = 'test-key',
+  copilots = [],
+  now = () => new Date(),
+  defaultQuota = null,
+  quotas = {},
+  stateFile = null
+} = {}) {
+  const normalizedQuotas = new Map();
+  if (quotas instanceof Map) {
+    for (const [id, limit] of quotas.entries()) {
+      if (Number.isInteger(limit) && limit >= 0) normalizedQuotas.set(String(id), limit);
+    }
+  } else if (quotas && typeof quotas === 'object') {
+    for (const [id, limit] of Object.entries(quotas)) {
+      if (Number.isInteger(limit) && limit >= 0) normalizedQuotas.set(String(id), limit);
+    }
+  }
   const state = {
     copilots: copilots.map((item) => ({ ...item })),
     running: [],
     leads: [],
     complete: [],
     seen: new Map(),
+    importedCount: new Map(),
+    quotaRejectedCount: new Map(),
+    quotas: normalizedQuotas,
+    defaultQuota: Number.isInteger(defaultQuota) && defaultQuota >= 0 ? defaultQuota : null,
     statuses: new Map(),
     failure: null,
     failRoutes: new Map(),
     unauthorized: 0
   };
+
+  function loadState() {
+    if (!stateFile || !fs.existsSync(stateFile)) return;
+    const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    if (raw.seen && typeof raw.seen === 'object') {
+      for (const [id, keys] of Object.entries(raw.seen)) {
+        state.seen.set(id, new Set(Array.isArray(keys) ? keys : []));
+      }
+    }
+    if (raw.importedCount && typeof raw.importedCount === 'object') {
+      for (const [id, count] of Object.entries(raw.importedCount)) {
+        if (Number.isInteger(count) && count >= 0) state.importedCount.set(id, count);
+      }
+    }
+    if (raw.quotaRejectedCount && typeof raw.quotaRejectedCount === 'object') {
+      for (const [id, count] of Object.entries(raw.quotaRejectedCount)) {
+        if (Number.isInteger(count) && count >= 0) state.quotaRejectedCount.set(id, count);
+      }
+    }
+    if (raw.quotas && typeof raw.quotas === 'object') {
+      for (const [id, limit] of Object.entries(raw.quotas)) {
+        if (Number.isInteger(limit) && limit >= 0) state.quotas.set(id, limit);
+      }
+    }
+  }
+
+  function persistState() {
+    if (!stateFile) return;
+    const dir = path.dirname(stateFile);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const snapshot = {
+      seen: Object.fromEntries([...state.seen.entries()].map(([id, set]) => [id, [...set]])),
+      importedCount: Object.fromEntries(state.importedCount.entries()),
+      quotaRejectedCount: Object.fromEntries(state.quotaRejectedCount.entries()),
+      quotas: Object.fromEntries(state.quotas.entries())
+    };
+    const tmp = `${stateFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snapshot));
+    fs.renameSync(tmp, stateFile);
+  }
+
+  loadState();
+
+  function quotaFor(id) {
+    const key = String(id);
+    if (state.quotas.has(key)) return state.quotas.get(key);
+    return state.defaultQuota;
+  }
+
+  function setQuota(id, limit) {
+    const key = String(id);
+    if (limit === null || limit === undefined) state.quotas.delete(key);
+    else if (Number.isInteger(limit) && limit >= 0) state.quotas.set(key, limit);
+    else throw new Error('Quota limit must be a non-negative integer or null');
+  }
+
+  function getQuotaState(id) {
+    const key = String(id);
+    const limit = quotaFor(key);
+    const imported = state.importedCount.get(key) || 0;
+    const quotaRejected = state.quotaRejectedCount.get(key) || 0;
+    if (limit === null) {
+      return { configured: false, limit: null, imported, quotaRejected, remaining: null, exhausted: false };
+    }
+    const remaining = Math.max(0, limit - imported);
+    return { configured: true, limit, imported, quotaRejected, remaining, exhausted: remaining === 0 };
+  }
 
   function setStatus(id, status) {
     state.statuses.set(String(id), status);
@@ -75,7 +165,12 @@ function createMockEmailCopilot({ apiKey = 'test-key', copilots = [], now = () =
       const id = parts[1];
       const listed = state.copilots.find((item) => String(item.id) === id);
       const status = state.statuses.get(id) || listed?.status || 'running';
-      return { status: 200, body: { id: Number.isFinite(Number(id)) ? Number(id) : id, status } };
+      const payload = { id: Number.isFinite(Number(id)) ? Number(id) : id, status };
+      const q = getQuotaState(id);
+      if (q.configured) {
+        payload.quota = { limit: q.limit, imported: q.imported, remaining: q.remaining, exhausted: q.exhausted };
+      }
+      return { status: 200, body: payload };
     }
     if (parts.length === 3 && parts[0] === 'copilots' && parts[2] === 'complete' && request.method === 'POST') {
       state.complete.push({ id: parts[1], at: now().toISOString() });
@@ -91,20 +186,50 @@ function createMockEmailCopilot({ apiKey = 'test-key', copilots = [], now = () =
       if (state.failure === 'ambiguous') {
         return { status: 200, body: { message: 'accepted some' } };
       }
-      const seen = state.seen.get(parts[1]) || new Set();
+      const id = parts[1];
+      const seen = state.seen.get(id) || new Set();
+      const limit = quotaFor(id);
+      const alreadyImported = state.importedCount.get(id) || 0;
+      let remaining = limit === null ? Infinity : Math.max(0, limit - alreadyImported);
       let imported = 0;
       let duplicates = 0;
+      let quotaRejected = 0;
       for (const lead of leads) {
         const key = `${String(lead.email || '').toLowerCase()}|${String(lead.companyName || '').toLowerCase()}`;
-        if (seen.has(key)) duplicates += 1;
-        else {
+        if (seen.has(key)) {
+          duplicates += 1;
+        } else if (remaining <= 0) {
+          quotaRejected += 1;
+        } else {
           seen.add(key);
           imported += 1;
+          remaining -= 1;
         }
       }
-      state.seen.set(parts[1], seen);
-      state.leads.push({ id: parts[1], leads, imported, duplicates });
-      return { status: 200, body: { imported, duplicates } };
+      state.seen.set(id, seen);
+      state.importedCount.set(id, alreadyImported + imported);
+      if (quotaRejected > 0) {
+        state.quotaRejectedCount.set(id, (state.quotaRejectedCount.get(id) || 0) + quotaRejected);
+      }
+      persistState();
+      if (limit === null) {
+        state.leads.push({ id, leads, imported, duplicates });
+        return { status: 200, body: { imported, duplicates } };
+      }
+      const quotaRemaining = Math.max(0, limit - (alreadyImported + imported));
+      const quotaExhausted = quotaRemaining === 0;
+      state.leads.push({ id, leads, imported, duplicates, quotaRejected, quotaExhausted });
+      return {
+        status: 200,
+        body: {
+          imported,
+          duplicates,
+          quotaRejected,
+          quotaExhausted,
+          quotaLimit: limit,
+          quotaRemaining
+        }
+      };
     }
     return { status: 404, body: { error: 'NOT_FOUND', message: 'Unknown mock route' } };
   }
@@ -152,14 +277,27 @@ function createMockEmailCopilot({ apiKey = 'test-key', copilots = [], now = () =
     return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
   }
 
-  return { fetchImpl, state, setStatus, setFailure, setCopilots, failRoute, listen, START_STATUSES };
+  return {
+    fetchImpl, state, setStatus, setFailure, setCopilots, setQuota, getQuotaState,
+    failRoute, listen, START_STATUSES
+  };
 }
 
 async function main() {
   const port = Number(process.env.EMAIL_COPILOT_MOCK_PORT || 3019);
   const apiKey = process.env.SCRAPER_API_KEY || 'test-key';
+  const rawDefaultQuota = process.env.MOCK_BACKEND_LEAD_QUOTA;
+  const defaultQuota = rawDefaultQuota !== undefined && rawDefaultQuota !== '' ? Number(rawDefaultQuota) : null;
+  let quotas = {};
+  if (process.env.MOCK_BACKEND_LEAD_QUOTAS) {
+    try { quotas = JSON.parse(process.env.MOCK_BACKEND_LEAD_QUOTAS); } catch { quotas = {}; }
+  }
+  const stateFile = process.env.MOCK_BACKEND_STATE_FILE || null;
   const mock = createMockEmailCopilot({
     apiKey,
+    defaultQuota: Number.isInteger(defaultQuota) && defaultQuota >= 0 ? defaultQuota : null,
+    quotas,
+    stateFile,
     copilots: [{
       id: 42,
       status: 'active',
@@ -168,7 +306,13 @@ async function main() {
     }]
   });
   const server = await mock.listen(port);
-  console.log(JSON.stringify({ mock: true, url: `http://127.0.0.1:${port}`, apiKeyConfigured: Boolean(apiKey) }));
+  console.log(JSON.stringify({
+    mock: true,
+    url: `http://127.0.0.1:${port}`,
+    apiKeyConfigured: Boolean(apiKey),
+    defaultQuota,
+    stateFileConfigured: Boolean(stateFile)
+  }));
   await new Promise(() => {});
 }
 

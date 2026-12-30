@@ -187,9 +187,19 @@ const expected = {
   105: ['TR|*', 'ES|madrid', 'PT|lisbon']
 };
 
+const mockLeadQuota = process.env.MOCK_BACKEND_LEAD_QUOTA === undefined || process.env.MOCK_BACKEND_LEAD_QUOTA === ''
+  ? 800
+  : Number(process.env.MOCK_BACKEND_LEAD_QUOTA);
+if (!Number.isInteger(mockLeadQuota) || mockLeadQuota < 0) {
+  throw new Error('MOCK_BACKEND_LEAD_QUOTA must be a non-negative integer');
+}
+const mockStateFile = process.env.MOCK_BACKEND_STATE_FILE || `${logDir}/mock-backend-state.json`;
+
 const mock = createMockEmailCopilot({
   apiKey: 'test-key',
-  copilots: []
+  copilots: [],
+  defaultQuota: mockLeadQuota,
+  stateFile: mockStateFile
 });
 
 async function mappingRows() {
@@ -288,17 +298,20 @@ async function report() {
     const batches = mock.state.leads.filter(
       batch => batch.id === id
     );
+    const quota = mock.getQuotaState(id);
 
     return {
       parent: id,
       niche: item.targetAudience.searchQuery,
       batches: batches.length,
-      imported: batches.reduce(
-        (sum, batch) => sum + (batch.imported || 0), 0
-      ),
+      imported: quota.imported,
       duplicates: batches.reduce(
         (sum, batch) => sum + (batch.duplicates || 0), 0
       ),
+      quotaLimit: quota.limit,
+      quotaRemaining: quota.remaining,
+      quotaRejected: quota.quotaRejected,
+      quotaExhausted: quota.exhausted,
       completed: mock.state.complete.some(
         event => event.id === id
       )

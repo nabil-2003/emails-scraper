@@ -22,6 +22,10 @@ function externalToJson(row) {
     runningAnnouncedAt: row.running_announced_at,
     completedAnnouncedAt: row.completed_announced_at,
     remoteStoppedAt: row.remote_stopped_at,
+    quotaExhaustedAt: row.quota_exhausted_at,
+    quotaLimit: row.quota_limit === undefined ? null : row.quota_limit,
+    quotaImported: row.quota_imported === undefined ? null : row.quota_imported,
+    quotaRemaining: row.quota_remaining === undefined ? null : row.quota_remaining,
     lastSeenAt: row.last_seen_at,
     lastStatusPollAt: row.last_status_poll_at,
     scopeError: row.scope_error,
@@ -82,6 +86,7 @@ function batchToJson(row) {
     responseBody: row.response_body,
     imported: row.imported,
     duplicates: row.duplicates,
+    quotaRejected: row.quota_rejected === undefined ? null : row.quota_rejected,
     error: row.error,
     nextAttemptAt: row.next_attempt_at,
     createdAt: row.created_at,
@@ -157,6 +162,13 @@ class EmailCopilotRepository {
            ELSE remote_stopped_at END,
          last_status_poll_at = CASE WHEN $7::boolean THEN $8 ELSE last_status_poll_at END,
          last_error = COALESCE($9::jsonb, last_error),
+         quota_exhausted_at = CASE
+           WHEN $10::boolean THEN $8
+           WHEN $11::boolean THEN NULL
+           ELSE quota_exhausted_at END,
+         quota_limit = CASE WHEN $12::integer IS NOT NULL THEN $12::integer ELSE quota_limit END,
+         quota_imported = CASE WHEN $13::integer IS NOT NULL THEN $13::integer ELSE quota_imported END,
+         quota_remaining = CASE WHEN $14::integer IS NOT NULL THEN $14::integer ELSE quota_remaining END,
          updated_at = $8
        WHERE external_id = $1 RETURNING *`,
       [
@@ -168,7 +180,12 @@ class EmailCopilotRepository {
         Boolean(patch.clearStop),
         Boolean(patch.polled),
         now,
-        patch.lastError ? JSON.stringify(patch.lastError) : null
+        patch.lastError ? JSON.stringify(patch.lastError) : null,
+        Boolean(patch.quotaExhausted),
+        Boolean(patch.clearQuotaExhausted),
+        Number.isInteger(patch.quotaLimit) ? patch.quotaLimit : null,
+        Number.isInteger(patch.quotaImported) ? patch.quotaImported : null,
+        Number.isInteger(patch.quotaRemaining) ? patch.quotaRemaining : null
       ]
     );
     return externalToJson(result.rows[0]);
@@ -358,6 +375,7 @@ class EmailCopilotRepository {
            response_body = $4::jsonb,
            imported = $5,
            duplicates = $6,
+           quota_rejected = $10,
            error = $7::jsonb,
            next_attempt_at = $8,
            acknowledged_at = CASE WHEN $3 = 'acknowledged' THEN $9 ELSE acknowledged_at END,
@@ -372,9 +390,34 @@ class EmailCopilotRepository {
           patch.duplicates ?? null,
           patch.error ? JSON.stringify(patch.error) : null,
           patch.nextAttemptAt || null,
-          now
+          now,
+          patch.quotaRejected ?? null
         ]
       );
+      if (patch.externalQuota) {
+        const eq = patch.externalQuota;
+        await client.query(
+          `UPDATE ${SCHEMA}.external_copilots SET
+             quota_exhausted_at = CASE
+               WHEN $2::boolean THEN $6
+               WHEN $3::boolean THEN NULL
+               ELSE quota_exhausted_at END,
+             quota_limit = CASE WHEN $4::integer IS NOT NULL THEN $4::integer ELSE quota_limit END,
+             quota_imported = CASE WHEN $5::integer IS NOT NULL THEN $5::integer ELSE quota_imported END,
+             quota_remaining = CASE WHEN $7::integer IS NOT NULL THEN $7::integer ELSE quota_remaining END,
+             updated_at = $6
+           WHERE external_id = $1`,
+          [
+            result.rows[0].external_id,
+            Boolean(eq.quotaExhausted),
+            Boolean(eq.clearQuotaExhausted),
+            Number.isInteger(eq.quotaLimit) ? eq.quotaLimit : null,
+            Number.isInteger(eq.quotaImported) ? eq.quotaImported : null,
+            now,
+            Number.isInteger(eq.quotaRemaining) ? eq.quotaRemaining : null
+          ]
+        );
+      }
       if (patch.candidateStatus) {
         await client.query(
           `UPDATE ${SCHEMA}.delivery_candidates

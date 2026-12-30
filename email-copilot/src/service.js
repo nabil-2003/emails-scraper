@@ -198,12 +198,38 @@ function createService({
       }
       if (STOP_STATUSES.has(remoteStatus)) {
         await repository.patchExternal(parent.externalId, { remoteStatus, stop: true, polled: true }, now);
-        await stopChildren(parent.externalId, now);
+        await stopChildren(parent.externalId, now, 'remote_paused');
       } else if (START_STATUSES.has(remoteStatus)) {
-        await repository.patchExternal(parent.externalId, {
+        const quotaCleared = Boolean(
+          parent.quotaExhaustedAt &&
+          body?.quota &&
+          body.quota.exhausted === false &&
+          Number.isInteger(body.quota.remaining) &&
+          body.quota.remaining > 0
+        );
+        const patch = {
           remoteStatus, clearStop: true, polled: true
-        }, now);
-        await resumeChildren(parent.externalId, now);
+        };
+        if (quotaCleared) {
+          patch.clearQuotaExhausted = true;
+          patch.quotaLimit = Number.isInteger(body.quota.limit) ? body.quota.limit : parent.quotaLimit;
+          patch.quotaImported = Number.isInteger(body.quota.imported) ? body.quota.imported : parent.quotaImported;
+          patch.quotaRemaining = body.quota.remaining;
+        } else if (body?.quota && Number.isInteger(body.quota.limit)) {
+          patch.quotaLimit = body.quota.limit;
+          if (Number.isInteger(body.quota.imported)) patch.quotaImported = body.quota.imported;
+          if (Number.isInteger(body.quota.remaining)) patch.quotaRemaining = body.quota.remaining;
+        }
+        await repository.patchExternal(parent.externalId, patch, now);
+        if (parent.quotaExhaustedAt && !quotaCleared) {
+          // Recover from any crash between persisting quotaExhaustedAt and pausing all children.
+          await stopChildren(parent.externalId, now, 'quota_paused');
+        } else if (quotaCleared) {
+          // Resume only children paused due to quota exhaustion, never unrelated pauses.
+          await resumeChildren(parent.externalId, now, { onlyQuotaPaused: true });
+        } else {
+          await resumeChildren(parent.externalId, now);
+        }
       } else {
         await repository.patchExternal(parent.externalId, { remoteStatus, polled: true }, now);
         await anomaly({
@@ -217,13 +243,13 @@ function createService({
     }
   }
 
-  async function stopChildren(externalId, now) {
+  async function stopChildren(externalId, now, pauseStatus = 'remote_paused') {
     const children = await repository.listChildren(externalId);
     await Promise.all(children.map(async child => {
       if (!child.m08CopilotId || child.remotePaused) return;
       try {
         await scheduler.pauseCopilot(child.m08CopilotId);
-        await repository.updateChild(child.childId, { remotePaused: true, status: 'remote_paused' }, now);
+        await repository.updateChild(child.childId, { remotePaused: true, status: pauseStatus }, now);
       } catch (error) {
         await anomaly({
           externalId, childId: child.childId, code: 'm08_pause_failed', message: error.message, now
@@ -232,10 +258,11 @@ function createService({
     }));
   }
 
-  async function resumeChildren(externalId, now) {
+  async function resumeChildren(externalId, now, { onlyQuotaPaused = false } = {}) {
     const children = await repository.listChildren(externalId);
     for (const child of children) {
       if (!child.remotePaused || !child.m08CopilotId) continue;
+      if (onlyQuotaPaused && child.status !== 'quota_paused') continue;
       try {
         await scheduler.resumeCopilot(child.m08CopilotId);
         await repository.updateChild(child.childId, { remotePaused: false, status: 'registered' }, now);
@@ -278,7 +305,7 @@ function createService({
   }
 
   async function syncChildLeads(child, parent, now) {
-    if (!child.m08CopilotId || child.remotePaused || parent.remoteStoppedAt) return { scanned: 0, inserted: 0, complete: false };
+    if (!child.m08CopilotId || child.remotePaused || parent.remoteStoppedAt || parent.quotaExhaustedAt) return { scanned: 0, inserted: 0, complete: false };
     const cursor = { ...(child.leadCursor || {}) };
     let afterEmailId = cursor.afterEmailId || null;
     let inserted = 0;
@@ -417,7 +444,7 @@ function createService({
     const batches = roundRobinByExternalId(await repository.listDueBatches(now));
     for (const batch of batches) {
       const parent = await repository.getExternalCopilot(batch.externalId);
-      if (parent?.remoteStoppedAt) continue;
+      if (parent?.remoteStoppedAt || parent?.quotaExhaustedAt) continue;
       const leads = batch.requestBody?.leads || [];
       const attempt = batch.attempt + 1;
       const batchAgeMs = batch.createdAt
@@ -429,14 +456,45 @@ function createService({
         const durationMs = Date.now() - startedAt;
         const result = acknowledgement(leads.length, response);
         if (result.accounted) {
+          const hasQuotaRejected = Number.isInteger(result.quotaRejected) && result.quotaRejected > 0;
+          const externalQuota = (result.quotaExhausted || Number.isInteger(result.quotaLimit) || Number.isInteger(result.quotaRemaining))
+            ? {
+                quotaExhausted: Boolean(result.quotaExhausted),
+                quotaLimit: Number.isInteger(result.quotaLimit) ? result.quotaLimit : null,
+                quotaImported: Number.isInteger(result.quotaLimit) && Number.isInteger(result.quotaRemaining)
+                  ? Math.max(0, result.quotaLimit - result.quotaRemaining)
+                  : null,
+                quotaRemaining: Number.isInteger(result.quotaRemaining) ? result.quotaRemaining : (result.quotaExhausted ? 0 : null)
+              }
+            : null;
           await repository.saveBatchResult(batch.batchId, {
             countAttempt: true,
-            status: 'acknowledged',
+            status: hasQuotaRejected ? 'partial' : 'acknowledged',
             responseBody: response,
             imported: result.imported,
             duplicates: result.duplicates,
-            candidateStatus: 'acknowledged'
+            ...(result.quotaRejected !== undefined ? { quotaRejected: result.quotaRejected } : {}),
+            ...(hasQuotaRejected ? { error: { reason: 'quota_exhausted', category: 'quota', quotaRejected: result.quotaRejected } } : {}),
+            ...(externalQuota ? { externalQuota } : {}),
+            candidateStatus: hasQuotaRejected ? 'held_partial' : 'acknowledged'
           }, now);
+          if (result.quotaExhausted) {
+            await stopChildren(batch.externalId, now, 'quota_paused');
+            await anomaly({
+              externalId: batch.externalId,
+              code: 'quota_exhausted',
+              message: 'External backend quota exhausted; parent children paused',
+              details: {
+                batchId: batch.batchId,
+                imported: result.imported,
+                duplicates: result.duplicates,
+                quotaRejected: result.quotaRejected || 0,
+                quotaLimit: result.quotaLimit ?? null,
+                quotaRemaining: 0
+              },
+              now
+            });
+          }
           logger?.info?.({
             service: 'email-copilot',
             eventCategory: 'delivery',
@@ -444,8 +502,9 @@ function createService({
             attempt, durationMs, batchAgeMs, dueBatchCount: batches.length,
             submitted: leads.length,
             imported: result.imported, duplicates: result.duplicates,
-            classification: 'acknowledged'
-          }, 'EmailCopilot lead batch acknowledged');
+            ...(result.quotaRejected !== undefined ? { quotaRejected: result.quotaRejected } : {}),
+            classification: result.quotaExhausted ? 'quota_exhausted' : 'acknowledged'
+          }, result.quotaExhausted ? 'EmailCopilot lead batch hit quota exhaustion' : 'EmailCopilot lead batch acknowledged');
         } else {
           await repository.saveBatchResult(batch.batchId, {
             countAttempt: true,
@@ -551,7 +610,7 @@ function createService({
   async function maybeComplete(now) {
     const parents = await repository.listExternalCopilots();
     for (const parent of parents) {
-      if (parent.completedAnnouncedAt || parent.remoteStoppedAt || !parent.runningAnnouncedAt) continue;
+      if (parent.completedAnnouncedAt || parent.remoteStoppedAt || parent.quotaExhaustedAt || !parent.runningAnnouncedAt) continue;
       const children = await repository.listChildren(parent.externalId);
       if (!children.length) continue;
       let allCompleted = true;

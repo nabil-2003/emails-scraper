@@ -76,13 +76,28 @@ function chunk(items, size) {
 function acknowledgement(submittedCount, response) {
   const imported = response?.imported;
   const duplicates = response?.duplicates;
-  if (!Number.isInteger(imported) || !Number.isInteger(duplicates) || imported < 0 || duplicates < 0) {
-    return { accounted: false, reason: 'ambiguous_response', imported: null, duplicates: null };
+  const quotaRejected = response?.quotaRejected === undefined ? 0 : response.quotaRejected;
+  if (!Number.isInteger(imported) || !Number.isInteger(duplicates) || !Number.isInteger(quotaRejected) ||
+      imported < 0 || duplicates < 0 || quotaRejected < 0) {
+    return { accounted: false, reason: 'ambiguous_response', imported: null, duplicates: null, quotaRejected: null };
   }
-  if (imported + duplicates !== submittedCount) {
-    return { accounted: false, reason: 'partial_response', imported, duplicates };
+  if (imported + duplicates + quotaRejected !== submittedCount) {
+    return { accounted: false, reason: 'partial_response', imported, duplicates, quotaRejected };
   }
-  return { accounted: true, reason: 'acknowledged', imported, duplicates };
+  const quotaExhausted = Boolean(response?.quotaExhausted || quotaRejected > 0);
+  const result = {
+    accounted: true,
+    reason: quotaExhausted ? 'quota_exhausted' : 'acknowledged',
+    imported,
+    duplicates
+  };
+  if (response?.quotaRejected !== undefined || quotaExhausted) {
+    result.quotaRejected = quotaRejected;
+    result.quotaExhausted = quotaExhausted;
+    if (Number.isInteger(response?.quotaLimit)) result.quotaLimit = response.quotaLimit;
+    if (Number.isInteger(response?.quotaRemaining)) result.quotaRemaining = response.quotaRemaining;
+  }
+  return result;
 }
 
 module.exports = {
