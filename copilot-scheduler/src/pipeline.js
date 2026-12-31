@@ -2026,7 +2026,8 @@ function createPipeline({
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
       }
-      if (lease.releaseReason !== 'round_robin_quantum_expired') {
+      if (lease.releaseReason !== 'round_robin_quantum_expired' ||
+          copilot.completionReason === 'quota_reached') {
         await releaseActiveJobs(copilot.copilotId, now);
       }
       await setWorkState(copilot.copilotId, {
@@ -2043,6 +2044,9 @@ function createPipeline({
       // Re-confirm worker ownership and release on every attempt. Persisted
       // checkpoints never allow the slot to be freed without M04 confirmation.
       state = { ...state, workerReleased: false };
+      if (copilot.completionReason === 'quota_reached') {
+        await releaseActiveJobs(copilot.copilotId, now);
+      }
     }
 
     const ownedPlans = await resolveOwnedPlans();
@@ -2246,23 +2250,30 @@ function createPipeline({
               ? 'retrying'
               : 'paused';
     const userPaused = Boolean(copilot.userPaused);
-    const reason = userPaused
-      ? 'user_pause'
-      : copilot.cancelRequested
-        ? 'user_cancel'
-        : (state.pauseReason || lease.releaseReason || copilot.pauseReason || 'paused');
+    const reason = copilot.completionReason === 'quota_reached'
+      ? 'quota_reached'
+      : userPaused
+        ? 'user_pause'
+        : copilot.cancelRequested
+          ? 'user_cancel'
+          : (state.pauseReason || lease.releaseReason || copilot.pauseReason || 'paused');
+    const isQuotaReached = reason === 'quota_reached';
+    const effectiveTarget = isQuotaReached ? 'completed' : target;
     const result = await repository.finalizeLease({
       leaseId: lease.leaseId,
       state: 'released',
-      copilotStatus: target,
+      copilotStatus: effectiveTarget,
       reason,
-      completionReason: target === 'cancelled'
-        ? 'cancelled_by_request'
-        : (target === 'failed' ? 'stage_failed' : null),
-      enqueue: (target === 'paused' && !userPaused) || target === 'retrying',
+      completionType: isQuotaReached ? 'external' : null,
+      completionReason: isQuotaReached
+        ? 'quota_reached'
+        : (effectiveTarget === 'cancelled'
+          ? 'cancelled_by_request'
+          : (effectiveTarget === 'failed' ? 'stage_failed' : null)),
+      enqueue: !isQuotaReached && ((effectiveTarget === 'paused' && !userPaused) || effectiveTarget === 'retrying'),
       patch: {
-        userPaused,
-        pauseReason: target === 'paused' ? reason : null
+        userPaused: isQuotaReached ? false : userPaused,
+        pauseReason: effectiveTarget === 'paused' ? reason : null
       },
       details: {
         workerReleased: true,
@@ -2271,7 +2282,9 @@ function createPipeline({
         coverageId,
         cooperativePauseState: state
       },
-      eventType: target === 'cancelled'
+      eventType: effectiveTarget === 'completed'
+        ? 'copilot.completed'
+        : target === 'cancelled'
         ? 'copilot.cancelled'
         : target === 'failed'
           ? 'copilot.failed'
@@ -2280,17 +2293,19 @@ function createPipeline({
             : target === 'retrying'
               ? 'copilot.retrying'
               : 'copilot.paused',
-      outboxType: target === 'failed' || target === 'blocked' || target === 'retrying'
-        ? `copilot.${target}`
-        : 'copilot.schedule',
+      outboxType: effectiveTarget === 'completed'
+        ? 'copilot.completed'
+        : target === 'failed' || target === 'blocked' || target === 'retrying'
+          ? `copilot.${target}`
+          : 'copilot.schedule',
       now
     });
     await repository.setCheckpoint(copilot.copilotId, pauseKey, {
-      ...state, finalizedAt: now, target
+      ...state, finalizedAt: now, target: effectiveTarget
     }, { now });
     return {
       status: 'finalized',
-      target,
+      target: effectiveTarget,
       lease: result?.lease || null,
       copilot: result?.copilot || null,
       alreadyFinalized: Boolean(result?.alreadyFinalized)

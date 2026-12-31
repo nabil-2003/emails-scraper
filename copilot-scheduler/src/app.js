@@ -250,7 +250,9 @@ function createApp({ service, logger = true }) {
 
   app.post('/copilots/:copilotId/complete', {
     schema: { params: idParams() }
-  }, async (request) => service.completeCopilot(request.params.copilotId));
+  }, async (request) => service.completeCopilot(request.params.copilotId, {
+    reason: request.body?.reason ?? null
+  }));
 
   app.setNotFoundHandler((request, reply) => {
     reply.code(404).send({

@@ -1265,7 +1265,10 @@ function createService({
     return { ...updated, accepted: true };
   }
 
-  async function completeCopilot(copilotId) {
+  async function completeCopilot(copilotId, { reason = null } = {}) {
+    if (reason !== null && (typeof reason !== 'string' || !reason.trim() || reason.length > 120)) {
+      throw new ValidationError('completion reason must be a non-empty string of at most 120 characters');
+    }
     const copilot = await requireCopilot(copilotId);
     if (copilot.status === 'completed') {
       return { ...copilot, accepted: true };
@@ -1276,7 +1279,7 @@ function createService({
         'INVALID_COPILOT_STATE'
       );
     }
-    if (copilot.status === 'pausing') {
+    if (copilot.status === 'pausing' && reason !== 'quota_reached') {
       throw new ConflictError(
         'Copilot is pausing; resume it before requesting external completion',
         'PAUSE_IN_PROGRESS'
@@ -1284,11 +1287,85 @@ function createService({
     }
     const now = clock.now();
     const lease = await repository.getActiveLeaseForCopilot(copilotId);
-    if (lease?.state === 'releasing') {
+    if (lease?.state === 'releasing' && reason !== 'quota_reached') {
       throw new ConflictError(
         'Copilot is releasing its worker; resume it before requesting external completion',
         'PAUSE_IN_PROGRESS'
       );
+    }
+    if (reason === 'quota_reached') {
+      if (lease?.state === 'releasing') {
+        const updated = await repository.updateCopilot(copilotId, {
+          externalCompletionRequested: true,
+          externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
+          completionType: 'external',
+          completionReason: 'quota_reached',
+          userPaused: false,
+          cancelRequested: false,
+          blockingReason: null,
+          retryAfter: null
+        }, { now });
+        await repository.recordEvent(copilotId, 'copilot.quota_completion_requested', {
+          message: 'Quota completion requested during cooperative worker release',
+          details: { leaseId: lease.leaseId }, now
+        });
+        return { ...updated, accepted: true, leaseId: lease.leaseId };
+      }
+      if (lease) {
+        const result = await repository.markLeaseReleasing({
+          leaseId: lease.leaseId,
+          reason: 'quota_reached',
+          patch: {
+            externalCompletionRequested: true,
+            externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
+            completionType: 'external',
+            completionReason: 'quota_reached',
+            userPaused: false,
+            cancelRequested: false,
+            blockingReason: null,
+            retryAfter: null
+          },
+          details: { leaseId: lease.leaseId, completionType: 'external', completionReason: 'quota_reached' },
+          now
+        });
+        if (!result) {
+          throw new ConflictError('Scheduling lease changed during quota completion; retry the request', 'LEASE_CHANGED');
+        }
+        return { ...result.copilot, accepted: true, leaseId: lease.leaseId };
+      }
+      const claimed = await repository.beginQuotaCompletion(copilotId, { now });
+      if (claimed?.lease) {
+        return completeCopilot(copilotId, { reason });
+      }
+      if (claimed?.copilot?.status === 'completed') {
+        return { ...claimed.copilot, accepted: true };
+      }
+      await pipeline.stopExternalWork(claimed.copilot, now);
+      await repository.clearBlockingConditions(copilotId, { now });
+      await repository.removeFromQueue(copilotId);
+      const updated = await repository.transitionCopilot(copilotId, 'completed', {
+        reason: 'quota_reached',
+        details: { previousStatus: copilot.status, completionType: 'external', completionReason: 'quota_reached' },
+        patch: {
+          externalCompletionRequested: true,
+          externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
+          completionType: 'external',
+          completionReason: 'quota_reached',
+          userPaused: false,
+          cancelRequested: false,
+          pauseReason: null,
+          blockingReason: null,
+          retryAfter: null,
+          lastError: null,
+          finishedAt: now
+        },
+        eventType: 'copilot.completed',
+        eventMessage: 'Copilot completed because external backend quota was reached',
+        outboxType: 'copilot.completed',
+        routingKey: ROUTING_KEYS.scheduler,
+        now
+      });
+      return { ...updated, accepted: true };
     }
     if (lease) {
       const updated = await repository.transitionCopilot(copilotId, 'draining', {

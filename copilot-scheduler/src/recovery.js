@@ -66,6 +66,10 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
             ['completed', 'completed_with_anomalies'].includes(coverage?.status)) continue;
 
         if (status === 'pausing') {
+          // A quota completion without a Maps lease is stopping independent
+          // enrichment jobs. M09 retries the request after a restart; turning
+          // this state into an ordinary pause could admit work again.
+          if (copilot.completionReason === 'quota_reached') continue;
           const target = copilot.cancelRequested ? 'cancelled' : 'paused';
           const enqueue = target === 'paused' && !copilot.userPaused;
           const updated = await repository.transitionCopilot(copilot.copilotId, target, {

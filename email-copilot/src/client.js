@@ -122,6 +122,12 @@ function createSchedulerClient({ config, fetchImpl }) {
         if (error.statusCode === 409) return { accepted: true, already: true };
         throw error;
       }
+    },
+    async completeCopilot(copilotId, { reason = 'quota_reached' } = {}) {
+      return http.request('POST', `${root}/copilots/${encodeURIComponent(copilotId)}/complete`, {
+        body: reason ? { reason } : {},
+        accepted: [200, 202]
+      });
     }
   };
 }

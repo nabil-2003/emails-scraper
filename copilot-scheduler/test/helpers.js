@@ -359,10 +359,38 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       return rows[0] ? clone(rows[0]) : null;
     },
 
+    async beginQuotaCompletion(copilotId, { now }) {
+      const copilot = state.copilots.get(copilotId);
+      if (!copilot) return null;
+      const owned = enumerate(state.leases.values()).find(lease =>
+        lease.copilotId === copilotId && ['active', 'releasing'].includes(lease.state));
+      if (owned || copilot.status === 'completed') {
+        return { copilot: clone(copilot), lease: owned ? clone(owned) : null };
+      }
+      const previous = copilot.status;
+      Object.assign(copilot, {
+        status: 'pausing', userPaused: true,
+        externalCompletionRequested: true,
+        externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || nowDate(now),
+        completionType: 'external', completionReason: 'quota_reached',
+        blockingReason: null, retryAfter: null, updatedAt: nowDate(now)
+      });
+      removeQueue(copilotId);
+      if (previous !== 'pausing') pushTransition(copilotId, previous, 'pausing', 'quota_reached', {}, now);
+      pushEvent(copilotId, 'copilot.quota_completion_requested', {
+        message: 'Quota completion claimed; stopping external work before terminal transition', now
+      });
+      return { copilot: clone(copilot), lease: null };
+    },
+
     async acquireLease({ leaseId, slotKey, copilotId, ownerId, resources = {}, leaseMs, quantumMs, reason = 'scheduled', now }) {
       const at = nowDate(now);
       const copilot = state.copilots.get(copilotId);
       if (!copilot) return null;
+      if (copilot.userPaused || copilot.cancelRequested ||
+          !['queued', 'paused', 'waiting_for_resources', 'retrying', 'draining'].includes(copilot.status) ||
+          (copilot.status === 'retrying' && copilot.retryAfter &&
+           new Date(copilot.retryAfter).getTime() > at.getTime())) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.copilotId === copilotId && ['active', 'releasing'].includes(lease.state))) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.slotKey === slotKey && ['active', 'releasing'].includes(lease.state))) return null;
       const group = copilot.completionConditions?.schedulingGroup;

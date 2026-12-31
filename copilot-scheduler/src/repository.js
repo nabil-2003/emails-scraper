@@ -814,6 +814,38 @@ class CopilotSchedulerRepository {
     return leaseToJson(result.rows[0]);
   }
 
+  async beginQuotaCompletion(copilotId, { now }) {
+    return this.withTransaction(async (client) => {
+      const copilot = await this._getCopilotForUpdate(client, copilotId);
+      if (!copilot) return null;
+      const owned = await client.query(
+        `SELECT * FROM ${SCHEMA}.scheduling_leases
+         WHERE copilot_id = $1 AND state IN ('active', 'releasing')
+         ORDER BY acquired_at DESC LIMIT 1`, [copilotId]
+      );
+      if (owned.rowCount || copilot.status === 'completed') {
+        return { copilot: copilotToJson(copilot), lease: leaseToJson(owned.rows[0]) };
+      }
+      const updated = await this._updateCopilotRow(client, copilotId, {
+        status: 'pausing', userPaused: true,
+        externalCompletionRequested: true,
+        externalCompletionRequestedAt: copilot.external_completion_requested_at || now,
+        completionType: 'external', completionReason: 'quota_reached',
+        blockingReason: null, retryAfter: null
+      }, now);
+      await this._removeQueue(client, copilotId);
+      if (copilot.status !== 'pausing') {
+        await this._transition(client, copilotId, copilot.status, 'pausing', {
+          reason: 'quota_reached', now
+        });
+      }
+      await this._event(client, copilotId, 'copilot.quota_completion_requested', {
+        message: 'Quota completion claimed; stopping external work before terminal transition', now
+      });
+      return { copilot: copilotToJson(updated), lease: null };
+    });
+  }
+
   async acquireLease({
     leaseId, slotKey, copilotId, ownerId, resources = {},
     leaseMs, quantumMs, reason = 'scheduled', now
@@ -822,6 +854,10 @@ class CopilotSchedulerRepository {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext('copilot_scheduler.leases'))`);
       const copilot = await this._getCopilotForUpdate(client, copilotId);
       if (!copilot) return null;
+      if (copilot.user_paused || copilot.cancel_requested ||
+          !['queued', 'paused', 'waiting_for_resources', 'retrying', 'draining'].includes(copilot.status) ||
+          (copilot.status === 'retrying' && copilot.retry_after &&
+           new Date(copilot.retry_after).getTime() > new Date(now).getTime())) return null;
       const existingForCopilot = await client.query(
         `SELECT 1 FROM ${SCHEMA}.scheduling_leases
          WHERE copilot_id = $1 AND state IN ('active', 'releasing')`,

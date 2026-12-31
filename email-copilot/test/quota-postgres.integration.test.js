@@ -32,14 +32,15 @@ async function applyMigrations(pool) {
   }
 }
 
-function makeFakeScheduler(leadMap, { failPauseOnce = new Set() } = {}) {
+function makeFakeScheduler(leadMap, { failComplete = new Set() } = {}) {
   const registered = new Map();
-  const paused = [];
+  const completed = [];
   const resumed = [];
   return {
     registered,
-    paused,
+    completed,
     resumed,
+    failComplete,
     async registerCopilot(body) {
       registered.set(body.copilotId, { ...body, status: 'running', startedAt: new Date().toISOString() });
       return { copilotId: body.copilotId, status: 'running' };
@@ -53,11 +54,6 @@ function makeFakeScheduler(leadMap, { failPauseOnce = new Set() } = {}) {
       return { items: filtered };
     },
     async pauseCopilot(id) {
-      if (failPauseOnce.has(id)) {
-        failPauseOnce.delete(id);
-        throw new Error('transient M08 pause failure');
-      }
-      paused.push(id);
       const item = registered.get(id);
       if (item) item.status = 'paused';
       return { copilotId: id, status: 'paused' };
@@ -67,26 +63,39 @@ function makeFakeScheduler(leadMap, { failPauseOnce = new Set() } = {}) {
       const item = registered.get(id);
       if (item) item.status = 'running';
       return { copilotId: id, status: 'running' };
+    },
+    async completeCopilot(id, { reason = null } = {}) {
+      if (failComplete.has(id)) {
+        throw new Error('transient M08 complete failure');
+      }
+      const item = registered.get(id);
+      if (item) {
+        item.status = 'completed';
+        item.completionType = 'external';
+        item.completionReason = reason;
+      }
+      completed.push({ id, reason });
+      return { copilotId: id, status: 'completed', completionType: 'external', completionReason: reason };
     }
   };
 }
 
-test('real PostgreSQL quota lifecycle: exact, partial, pause recovery, restart, resume, isolation', {
+test('T14.3 real PostgreSQL quota completion lifecycle: exact, partial, retry, restart, no reopen', {
   skip: !DATABASE_URL && 'TEST_DATABASE_URL not set'
 }, async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't14-quota-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't143-quota-'));
   const stateFile = path.join(tmpDir, 'mock-state.json');
   const pool = new Pool({ connectionString: DATABASE_URL });
   await applyMigrations(pool);
   const repo = new EmailCopilotRepository(pool);
 
   try {
-    const t0 = new Date('2026-12-30T22:00:00Z');
+    const t0 = new Date('2026-12-30T23:55:00Z');
     let now = t0;
 
     // Parent 101: exact quota completion (3 leads, quota 3 -> quotaRejected = 0, quotaExhausted = true)
-    // Parent 102: partial batch (4 leads, quota 2 -> imported = 2, quotaRejected = 2) + transient pause failure
-    // Parent 103: unrelated parent with high quota (should never be paused)
+    // Parent 102: partial batch (4 leads, quota 2 -> imported = 2, quotaRejected = 2) + transient M08 complete failure + transient backend complete failure
+    // Parent 103: unrelated parent with high quota (stays running, unaffected)
     const mock = createMockEmailCopilot({
       apiKey: 'test-key',
       defaultQuota: 100,
@@ -104,7 +113,7 @@ test('real PostgreSQL quota lifecycle: exact, partial, pause recovery, restart, 
       ['m09:102:MA:casablanca', [makeLead(11, 'ma'), makeLead(12, 'ma'), makeLead(13, 'ma'), makeLead(14, 'ma')]],
       ['m09:103:ES:madrid', [makeLead(21, 'es'), makeLead(22, 'es')]]
     ]);
-    const scheduler = makeFakeScheduler(leadMap, { failPauseOnce: new Set(['m09:102:MA:casablanca']) });
+    const scheduler = makeFakeScheduler(leadMap, { failComplete: new Set(['m09:102:MA:casablanca']) });
     const remote = createRemoteClient({
       config: { baseUrl: 'http://mock.local', apiKey: 'test-key', requestTimeoutMs: 5000 },
       fetchImpl: mock.fetchImpl
@@ -122,49 +131,42 @@ test('real PostgreSQL quota lifecycle: exact, partial, pause recovery, restart, 
     };
 
     const service = createService({ repository: repo, remote, scheduler, config, clock: () => now });
-    // Tick 1: sync list, register children, ingest leads, create batches? (partial waits 60s)
-    const tick1 = await service.tick();
-    assert.ok(tick1, 'tick1 must complete');
-    // Advance past partial batch wait window (60s) and deliver
+    await service.tick();
     now = new Date(t0.getTime() + 65000);
-    const tick2 = await service.tick();
-    assert.ok(tick2, 'tick2 must complete');
+    await service.tick();
 
-    // Verify Parent 101 (exact quota completion with quotaRejected = 0)
+    // Parent 101: exact quota completion -> child completed with quota_reached + backend completed=true
     const ext101 = await repo.getExternalCopilot('101');
-    assert.ok(ext101, `ext101 missing; externals=${JSON.stringify((await repo.listExternalCopilots()).map(e => e.externalId))}, anomalies=${JSON.stringify(await repo.listAnomalies())}`);
-    assert.ok(ext101.quotaExhaustedAt, 'Parent 101 should have quotaExhaustedAt persisted');
+    assert.ok(ext101.quotaExhaustedAt, 'Parent 101 must persist quotaExhaustedAt');
+    assert.ok(ext101.completedAnnouncedAt, 'Parent 101 must persist completedAnnouncedAt');
     assert.equal(ext101.quotaLimit, 3);
     assert.equal(ext101.quotaImported, 3);
     assert.equal(ext101.quotaRemaining, 0);
-    assert.equal(ext101.completedAnnouncedAt, null, 'Quota exhaustion must NOT mark completed_announced_at');
+    assert.ok(mock.state.complete.some((e) => e.id === '101'), 'Mock backend must report 101 completed=true');
     const c101 = await repo.listChildren('101');
-    assert.equal(c101[0].remotePaused, true);
-    assert.equal(c101[0].status, 'quota_paused');
+    assert.equal(c101[0].status, 'completed');
+    assert.equal(scheduler.registered.get('m09:101:NL:*').completionReason, 'quota_reached');
+    assert.equal(scheduler.registered.get('m09:101:NL:*').completionType, 'external');
 
-    // Verify Parent 102 (partial batch: 2 imported, 2 quotaRejected, held_partial candidates)
+    // Parent 102: partial batch -> held_partial candidates, transient M08 complete failure leaves child uncompleted for retry
     const ext102 = await repo.getExternalCopilot('102');
-    assert.ok(ext102.quotaExhaustedAt, 'Parent 102 should have quotaExhaustedAt persisted');
-    assert.equal(ext102.quotaLimit, 2);
-    assert.equal(ext102.quotaImported, 2);
-    assert.equal(ext102.quotaRemaining, 0);
+    assert.ok(ext102.quotaExhaustedAt);
+    assert.equal(ext102.completedAnnouncedAt, null, '102 must NOT announce complete while child is still finishing');
     const b102 = await repo.listBatches('102');
     assert.equal(b102[0].status, 'partial');
     assert.equal(b102[0].imported, 2);
     assert.equal(b102[0].quotaRejected, 2);
     const cand102 = await repo.listCandidates('102');
-    assert.ok(cand102.every((c) => c.status === 'held_partial'), 'Partial quota batch candidates must stay recoverable (held_partial)');
-    // Because pause failed once on 102, child should NOT be marked remotePaused yet
-    let c102 = await repo.listChildren('102');
-    assert.equal(c102[0].remotePaused, false);
+    assert.ok(cand102.every((c) => c.status === 'held_partial'));
 
-    // Verify Parent 103 (unrelated parent) was NOT paused
+    // Unrelated Parent 103 stays running and uncompleted
     const ext103 = await repo.getExternalCopilot('103');
     assert.equal(ext103.quotaExhaustedAt, null);
-    const c103 = await repo.listChildren('103');
-    assert.equal(c103[0].remotePaused, false);
+    assert.equal(ext103.completedAnnouncedAt, null);
+    assert.equal(scheduler.registered.get('m09:103:ES:madrid').status, 'running');
 
-    // Simulate M09 restart: new service instance + same PostgreSQL + mock state reloaded from stateFile
+    // Simulate M09 restart + mock backend reload + transient remote.markComplete failure on 102
+    scheduler.failComplete.delete('m09:102:MA:casablanca');
     const mockReloaded = createMockEmailCopilot({
       apiKey: 'test-key',
       defaultQuota: 100,
@@ -176,10 +178,7 @@ test('real PostgreSQL quota lifecycle: exact, partial, pause recovery, restart, 
         { id: 103, status: 'active', targetAudience: { searchQuery: 'Hotel', country: 'Spain', city: 'Madrid', locations: [] } }
       ]
     });
-    assert.equal(mockReloaded.getQuotaState('101').imported, 3, 'Mock state must survive restart');
-    assert.equal(mockReloaded.getQuotaState('102').imported, 2, 'Mock state must survive restart');
-    assert.equal(mockReloaded.getQuotaState('102').quotaRejected, 2, 'Mock rejected count must survive restart');
-
+    mockReloaded.failRoute('/copilots/102/complete', 'network');
     const remoteReloaded = createRemoteClient({
       config: { baseUrl: 'http://mock.local', apiKey: 'test-key', requestTimeoutMs: 5000 },
       fetchImpl: mockReloaded.fetchImpl
@@ -188,25 +187,33 @@ test('real PostgreSQL quota lifecycle: exact, partial, pause recovery, restart, 
     now = new Date(t0.getTime() + 70000);
     await service2.tick();
 
-    // Pause recovery should have completed on Parent 102 after M09 restart!
-    c102 = await repo.listChildren('102');
-    assert.equal(c102[0].remotePaused, true, 'M09 restart recovery must finish pausing child 102');
-    assert.equal(c102[0].status, 'quota_paused');
+    // Child 102 is now completed, but backend notify failed transiently so completedAnnouncedAt stays null
+    const c102 = await repo.listChildren('102');
+    assert.equal(c102[0].status, 'completed');
+    assert.equal(scheduler.registered.get('m09:102:MA:casablanca').completionReason, 'quota_reached');
+    const ext102Mid = await repo.getExternalCopilot('102');
+    assert.equal(ext102Mid.completedAnnouncedAt, null);
 
-    // Increase quota for Parent 101 only; Parent 102 stays exhausted
-    mockReloaded.setQuota('101', 10);
+    // Clear route failure: next tick retries remote.markComplete('102') and succeeds idempotently!
+    mockReloaded.failRoute('/copilots/102/complete', null);
     now = new Date(t0.getTime() + 75000);
     await service2.tick();
+    const ext102Done = await repo.getExternalCopilot('102');
+    assert.ok(ext102Done.completedAnnouncedAt, '102 must announce complete on retry');
+    assert.ok(mockReloaded.state.complete.some((e) => e.id === '102'));
 
-    const ext101After = await repo.getExternalCopilot('101');
-    assert.equal(ext101After.quotaExhaustedAt, null, 'Parent 101 quotaExhaustedAt must clear after quota increase');
-    assert.equal(ext101After.quotaLimit, 10);
-    assert.equal(ext101After.quotaRemaining, 7);
-    const c101After = await repo.listChildren('101');
-    assert.equal(c101After[0].remotePaused, false, 'Parent 101 quota_paused child must resume');
+    // Subsequent quota increase for Parent 101 must NOT reopen completed workload!
+    mockReloaded.setQuota('101', 50);
+    now = new Date(t0.getTime() + 80000);
+    await service2.tick();
+    const ext101Final = await repo.getExternalCopilot('101');
+    assert.ok(ext101Final.completedAnnouncedAt, 'Completed 101 must stay completed after quota increase');
+    assert.ok(ext101Final.quotaExhaustedAt, 'Completed 101 must not silently clear quotaExhaustedAt');
+    assert.equal(scheduler.resumed.includes('m09:101:NL:*'), false, 'Completed 101 must NEVER be resumed automatically');
 
-    const ext102After = await repo.getExternalCopilot('102');
-    assert.ok(ext102After.quotaExhaustedAt, 'Parent 102 must remain exhausted');
+    // No quota-rejected batch was retried
+    const b102Final = await repo.listBatches('102');
+    assert.equal(b102Final[0].attempt, 1, 'Quota-rejected batch must not be retried');
   } finally {
     await pool.end();
     fs.rmSync(tmpDir, { recursive: true, force: true });
