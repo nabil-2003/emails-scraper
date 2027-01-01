@@ -11,13 +11,9 @@ const { createApp } = require('./app');
 async function main() {
   const config = loadConfig();
   if (!config.databaseUrl) throw new Error('DATABASE_URL is required');
-  const logger = pino({ level: config.logLevel });
   const pool = new Pool({ connectionString: config.databaseUrl, max: config.databasePoolSize });
-  pool.on('connect', client => client.on('error', error =>
-    logger.warn({ err: error }, 'PostgreSQL client disconnected')));
-  pool.on('error', error =>
-    logger.warn({ err: error }, 'Idle PostgreSQL connection disconnected'));
   await runMigrations(pool);
+  const logger = pino({ level: config.logLevel });
   const repository = new EmailCopilotRepository(pool);
   const fetchImpl = globalThis.fetch;
   const service = createService({

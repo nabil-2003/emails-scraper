@@ -84,8 +84,7 @@ function createApp({ repository, service, config, logger = true }) {
         return reply.code(statusCode).send({
           error: error.code,
           message: error.message,
-          providerCode: error.providerCode,
-          retryAt: error.retryAt
+          providerCode: error.providerCode
         });
       }
       throw error;

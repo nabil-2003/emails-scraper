@@ -30,7 +30,6 @@ function loadConfig(env = process.env) {
     host: env.EMAIL_COPILOT_HOST || '0.0.0.0',
     port: integerEnv(env, 'EMAIL_COPILOT_PORT', 3009, 1, 65535),
     databaseUrl: env.DATABASE_URL || '',
-    rabbitmqUrl: env.RABBITMQ_URL || '',
     databasePoolSize: integerEnv(env, 'EMAIL_COPILOT_DATABASE_POOL_SIZE', 10, 2, 100),
     logLevel: env.LOG_LEVEL || env.EMAIL_COPILOT_LOG_LEVEL || 'info',
     baseUrl: (env.EMAIL_COPILOT_BASE_URL || 'https://api.emailcopilot.io/internal/scraper').replace(/\/+$/, ''),

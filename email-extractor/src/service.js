@@ -1620,7 +1620,17 @@ class ExtractionService {
         });
       }
       }
-      await this.repository.updateJobQualityBatch(emailBest, websiteBest, businessBest);
+      for (const [emailId, score] of emailBest) {
+        await this.repository.updateEmailQualityExact(emailId, score);
+      }
+      for (const item of websiteBest.values()) {
+        await this.repository.updateWebsiteEmailQuality(item.websiteId, item.emailId, item.score);
+      }
+      for (const item of businessBest.values()) {
+        await this.repository.updateBusinessEmailQuality(
+          item.businessId, item.emailId, item.score, item.associationScore
+        );
+      }
       processed += rows.length;
       if (rows.length < pageSize) break;
     }

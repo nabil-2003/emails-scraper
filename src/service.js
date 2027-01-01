@@ -5,8 +5,7 @@ const { normalizeCountry } = require('./country');
 const { createDiscoveryEngine } = require('./discovery-engine');
 const { createCityDiscovery } = require('./city-discovery');
 
-function createDiscoveryService({ repository, geonames, config, logger,
-  clock = { now: () => new Date() } }) {
+function createDiscoveryService({ repository, geonames, config, logger }) {
   const engine = createDiscoveryEngine({ repository, geonames, config, logger });
   const cityDiscovery = createCityDiscovery({ repository, geonames, config });
   const running = new Map();
@@ -28,36 +27,23 @@ function createDiscoveryService({ repository, geonames, config, logger,
   async function processJob(job) {
     let claim;
     try {
-      claim = await repository.claimJob(
-        job.id, job.country_code, config.geonamesUsername, clock.now());
+      claim = await repository.claimJob(job.id, job.country_code);
       if (!claim) return;
       await engine.run(job);
     } catch (error) {
       try {
-        if (error.code === 'PROVIDER_QUOTA_EXCEEDED') {
-          const cooldown = await repository.getProviderCooldown(
-            config.geonamesUsername, clock.now());
-          const retryAt = error.retryAt || cooldown?.retry_at ||
-            await repository.setProviderCooldown(
-              config.geonamesUsername, error.providerCode, error.message, clock.now());
-          await repository.waitForProvider(job.id, retryAt, error);
-        } else {
-          await repository.failJob(job.id, error);
-        }
+        await repository.failJob(job.id, error);
       } catch (persistenceError) {
         logger.error({ jobId: job.id, err: persistenceError },
           'Could not persist discovery failure state');
       }
-      (logger[error.code === 'PROVIDER_QUOTA_EXCEEDED' ? 'warn' : 'error'] || logger.error)?.({
+      logger.error({
         jobId: job.id,
         countryCode: job.country_code,
         code: error.code || 'DISCOVERY_ERROR',
         providerCode: error.providerCode || undefined,
-        retryAt: error.retryAt || undefined,
         err: error
-      }, error.code === 'PROVIDER_QUOTA_EXCEEDED'
-        ? 'Geographic discovery waiting for GeoNames quota recovery'
-        : 'Geographic discovery failed');
+      }, 'Geographic discovery failed');
     } finally {
       if (claim) await claim.release();
     }
@@ -69,21 +55,9 @@ function createDiscoveryService({ repository, geonames, config, logger,
       id: randomUUID(),
       countryCode,
       countryName: country.trim(),
-      refresh,
-      providerKey: config.geonamesUsername
+      refresh
     });
     if (!result.cached && ['queued', 'running'].includes(result.job.status)) {
-      const cooldown = await repository.getProviderCooldown(config.geonamesUsername, clock.now());
-      if (cooldown) {
-        await repository.waitForProvider(result.job.id, cooldown.retry_at,
-          new Error('GeoNames quota cooldown is active'));
-        result.job.status = 'waiting_provider';
-        result.job.retry_at = cooldown.retry_at;
-      }
-    }
-    if (!result.cached && (['queued', 'running'].includes(result.job.status) ||
-        (result.job.status === 'waiting_provider' && result.job.retry_at &&
-         new Date(result.job.retry_at).getTime() <= clock.now().getTime()))) {
       schedule(result.job);
     }
     return {
@@ -93,13 +67,12 @@ function createDiscoveryService({ repository, geonames, config, logger,
       cached: result.cached,
       cacheStatus: result.cached ? 'hit' : result.job.cache_status,
       refresh: Boolean(result.job.refresh),
-      reused: result.reused,
-      retryAt: result.job.retry_at || null
+      reused: result.reused
     };
   }
 
   async function resumePendingJobs() {
-    const jobs = await repository.listResumableJobs(config.geonamesUsername, clock.now());
+    const jobs = await repository.listResumableJobs();
     for (const job of jobs) schedule(job);
     return jobs.length;
   }
@@ -107,10 +80,6 @@ function createDiscoveryService({ repository, geonames, config, logger,
   async function getStatus(jobId) {
     const job = await repository.getJob(jobId);
     if (!job) return null;
-    if (job.status === 'waiting_provider' && job.retry_at &&
-        new Date(job.retry_at).getTime() <= clock.now().getTime()) {
-      schedule(job);
-    }
     const partitions = await repository.partitionSummary(jobId);
     const elapsedEnd = job.finished_at || new Date();
     const elapsedMs = Math.max(0,
@@ -138,9 +107,6 @@ function createDiscoveryService({ repository, geonames, config, logger,
       jobId: job.id,
       countryCode: job.country_code.trim(),
       status: job.status,
-      retryAt: job.retry_at,
-      providerCode: job.provider_code,
-      publishedJobId: job.published_job_id,
       phase: job.phase,
       cacheStatus: job.cache_status,
       refresh: job.refresh,

@@ -46,7 +46,6 @@ test('quality recomputation processes large jobs in bounded pages across lifecyc
   const service = Object.create(ExtractionService.prototype);
   let maximumPage = 0;
   let updates = 0;
-  let batches = 0;
   service.repository = {
     async getJobQualityInputs(_jobId, _ids, { limit, offset }) {
       maximumPage = Math.max(maximumPage, limit);
@@ -58,10 +57,9 @@ test('quality recomputation processes large jobs in bounded pages across lifecyc
         extraction_method: 'visible_text'
       }));
     },
-    async updateJobQualityBatch(emailBest, websiteBest, businessBest) {
-      batches++;
-      updates += emailBest.size + websiteBest.size + businessBest.size;
-    },
+    async updateEmailQualityExact() { updates++; },
+    async updateWebsiteEmailQuality() { updates++; },
+    async updateBusinessEmailQuality() { updates++; },
     async getJobQualityCounts() { return { emails: 1200, websiteEmails: 1200, businessEmails: 0 }; }
   };
   for (let job = 0; job < 3; job++) {
@@ -70,7 +68,6 @@ test('quality recomputation processes large jobs in bounded pages across lifecyc
   }
   assert.equal(maximumPage, 500);
   assert.equal(updates, 7200);
-  assert.equal(batches, 9);
 });
 
 test('domain backoff is reported immediately and does not occupy a waiter', async () => {

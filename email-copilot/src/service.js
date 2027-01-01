@@ -3,7 +3,6 @@
 const { parseTargetAudience } = require('./scopes');
 const { dedupeKey, deliveryPayload, enrichPayload, acknowledgement } = require('./leads');
 const { DependencyError } = require('./errors');
-const { MembershipConsumer } = require('./membership-consumer');
 
 const START_STATUSES = new Set(['active', 'running']);
 const STOP_STATUSES = new Set(['stopped', 'paused', 'cancelled', 'canceled', 'inactive', 'disabled', 'archived', 'completed']);
@@ -57,9 +56,6 @@ function createService({
 }) {
   let timer = null;
   let ticking = null;
-  const membershipConsumer = new MembershipConsumer({
-    repository, rabbitmqUrl: config.rabbitmqUrl, logger
-  });
 
   function nowDate() {
     const value = clock();
@@ -412,21 +408,14 @@ function createService({
     return { scanned, inserted, complete };
   }
 
-  async function syncLeads(now, eventMode = false) {
+  async function syncLeads(now) {
     const parents = await repository.listExternalCopilots();
     for (const parent of parents) {
-      if (parent.remoteStoppedAt || parent.quotaExhaustedAt) continue;
+      if (parent.remoteStoppedAt) continue;
       const children = await repository.listChildren(parent.externalId);
       for (const child of children) {
         try {
-          if (eventMode && child.leadCursor?.mode === 'event' &&
-              child.leadCursor.scanComplete && child.leadCursor.scanFinishedAt &&
-              now.getTime() - new Date(child.leadCursor.scanFinishedAt).getTime() < 3600000) {
-            continue;
-          }
-          const progress = eventMode
-            ? await repository.syncChildMembershipBatch(child.childId, { now })
-            : await syncChildLeads(child, parent, now);
+          const progress = await syncChildLeads(child, parent, now);
           logger?.debug?.({ externalId: parent.externalId, childId: child.childId,
             m08CopilotId: child.m08CopilotId, remotePaused: child.remotePaused,
             ...progress }, 'EmailCopilot lead scan checkpoint');
@@ -450,7 +439,7 @@ function createService({
   async function enqueueBatches(now) {
     const parents = await repository.listExternalCopilots();
     for (const parent of parents) {
-      if (parent.remoteStoppedAt || parent.quotaExhaustedAt) continue;
+      if (parent.remoteStoppedAt) continue;
       const children = await repository.listChildren(parent.externalId);
       let finished = children.length > 0;
       for (const child of children) {
@@ -476,13 +465,9 @@ function createService({
     }
   }
 
-  async function deliverDue(now, eventMode = false) {
+  async function deliverDue(now) {
     const batches = roundRobinByExternalId(await repository.listDueBatches(now));
-    for (const scheduled of batches) {
-      const batch = eventMode
-        ? await repository.prepareBatchForDelivery(scheduled.batchId, now)
-        : scheduled;
-      if (!batch) continue;
+    for (const batch of batches) {
       const parent = await repository.getExternalCopilot(batch.externalId);
       if (parent?.remoteStoppedAt || parent?.quotaExhaustedAt) continue;
       const leads = batch.requestBody?.leads || [];
@@ -648,15 +633,13 @@ function createService({
     }
   }
 
-  async function maybeComplete(now, eventMode = false) {
+  async function maybeComplete(now) {
     const parents = await repository.listExternalCopilots();
     for (const parent of parents) {
       if (parent.completedAnnouncedAt) continue;
       if (parent.quotaExhaustedAt) {
-        if (eventMode) await repository.markQuotaCandidates(parent.externalId, now);
         const allQuotaCompleted = await completeChildrenForQuota(parent.externalId, now);
         if (!allQuotaCompleted) continue;
-        if (eventMode && await repository.hasUnprocessedMembershipEvents(parent.externalId)) continue;
         try {
           await remote.markComplete(parent.externalId);
           await repository.patchExternal(parent.externalId, { announceComplete: true }, now);
@@ -703,20 +686,12 @@ function createService({
       if (!scansReady) {
         for (const child of children) {
           const cursor = child.leadCursor || {};
-          const finalScanInProgress = !cursor.scanComplete && cursor.scanStartedAt &&
-            new Date(cursor.scanStartedAt).getTime() >= latestCompletion;
-          if (finalScanInProgress) continue;
           if (!cursor.scanComplete || !cursor.scanFinishedAt || new Date(cursor.scanFinishedAt).getTime() < latestCompletion) {
             await repository.updateChild(child.childId, {
               leadCursor: { afterEmailId: null, scanComplete: false, scanStartedAt: now.toISOString() }
             }, now);
           }
         }
-        continue;
-      }
-      if (eventMode && await repository.hasUnprocessedMembershipEvents(parent.externalId)) {
-        logger?.debug?.({ externalId: parent.externalId },
-          'Parent completion deferred while membership events remain unprocessed');
         continue;
       }
       const blocking = await repository.countBlockingDeliveries(parent.externalId);
@@ -753,20 +728,14 @@ function createService({
       const now = nowDate();
       if (!config.enabled) return { enabled: false, reason };
       if (!remote || !scheduler) throw new DependencyError('EmailCopilot and M08 clients are required');
-      const eventMode = Boolean(config.rabbitmqUrl &&
-        await repository.membershipSourceAvailable?.());
-      if (eventMode && !membershipConsumer.channel) {
-        await membershipConsumer.start().catch(error =>
-          logger?.warn?.({ err: error }, 'M09 membership consumer will retry'));
-      }
       const listed = await syncList(now);
       await ensureChildren(now);
       await pollStatuses(now);
       await announceRunning(now);
-      await syncLeads(now, eventMode);
+      await syncLeads(now);
       await enqueueBatches(now);
-      await deliverDue(now, eventMode);
-      await maybeComplete(now, eventMode);
+      await deliverDue(now);
+      await maybeComplete(now);
       await repository.setCheckpoint('last_tick', { reason, at: now.toISOString(), listed: listed.ok }, now);
       return { enabled: true, reason, listed };
     })().finally(() => { ticking = null; });
@@ -786,7 +755,6 @@ function createService({
     if (timer) clearInterval(timer);
     timer = null;
     if (ticking) await ticking.catch(() => {});
-    await membershipConsumer.stop();
   }
 
   async function getHealth() {

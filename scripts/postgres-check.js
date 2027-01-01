@@ -102,7 +102,7 @@ async function waitForStatus(service, jobId) {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     const status = await service.getStatus(jobId);
-    if (['complete', 'complete_with_anomalies', 'partial', 'failed', 'waiting_provider'].includes(status.status)) {
+    if (['complete', 'complete_with_anomalies', 'partial', 'failed'].includes(status.status)) {
       return status;
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -299,8 +299,7 @@ async function main() {
 
     const failed = await service.discover({ country: 'Morocco' });
     const failedStatus = await waitForStatus(service, failed.jobId);
-    assert.equal(failedStatus.status, 'waiting_provider');
-    assert.ok(failedStatus.retryAt);
+    assert.equal(failedStatus.status, 'failed');
     assert.match(failedStatus.error, /quota reached/);
     assert.equal(await repository.getPublishedCountry('MA'), null);
 
@@ -326,7 +325,7 @@ async function main() {
       refresh: true
     });
     const failedRefreshStatus = await waitForStatus(failingService, failedRefresh.jobId);
-    assert.equal(failedRefreshStatus.status, 'waiting_provider');
+    assert.equal(failedRefreshStatus.status, 'failed');
     assert.equal(
       (await repository.getPublishedCountry('XK')).published_job_id,
       publishedBeforeFailedRefresh.published_job_id

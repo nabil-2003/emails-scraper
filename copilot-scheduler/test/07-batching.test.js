@@ -103,9 +103,7 @@ test('enrichment without a Maps lease observes retry backoff and resumes the sam
   let submissions = 0;
   c.clients.extractor.createJob = async payload => {
     submissions++;
-    if (submissions === 1) {
-      throw Object.assign(new Error('temporary dependency failure'), { code: 'ECONNRESET' });
-    }
+    if (submissions === 1) throw new Error('temporary dependency failure');
     return original(payload);
   };
   await c.service.enrich({ now: c.clock.now() });
@@ -137,10 +135,7 @@ test('exhausted enrichment retries without a Maps lease become terminal', async 
   const c = await setup();
   c.clientState.businesses = [{ businessId: c.ids.business1 }];
   let requests = 0;
-  c.clients.extractor.createJob = async () => {
-    requests++;
-    throw Object.assign(new Error('unavailable'), { code: 'ECONNRESET' });
-  };
+  c.clients.extractor.createJob = async () => { requests++; throw new Error('unavailable'); };
   for (let attempt = 0; attempt < 3; attempt++) {
     await c.service.enrich({ now: c.clock.now() });
     c.clock.advance(11000);

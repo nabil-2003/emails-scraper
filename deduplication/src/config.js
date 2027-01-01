@@ -12,7 +12,6 @@ function loadConfig(env = process.env) {
     host: env.DEDUP_HOST || '0.0.0.0',
     port: number('DEDUP_PORT', 3006),
     databaseUrl: env.DATABASE_URL,
-    rabbitmqUrl: env.RABBITMQ_URL || '',
     databasePoolSize: number('DEDUP_DATABASE_POOL_SIZE', 10),
     defaultBatchSize: number('DEDUP_DEFAULT_BATCH_SIZE', 500),
     thresholds: loadThresholds(env)
