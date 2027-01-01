@@ -9,6 +9,7 @@ const { createCheckpointManager } = require('./checkpoints');
 const { createPipeline } = require('./pipeline');
 const { createRecovery } = require('./recovery');
 const { createMessaging } = require('./messaging');
+const { MembershipConsumer } = require('./membership-consumer');
 const { normalizeCountry: normalizeCountryCode } = require('../../src/country');
 const { ROUTING_KEYS, TERMINAL_STATUSES } = require('./constants');
 const {
@@ -98,8 +99,10 @@ function createService({
   let timer = null;
   let heartbeatTimer = null;
   let enrichmentTimer = null;
+  let membershipTimer = null;
   let heartbeatInFlight = null;
   let enrichmentInFlight = null;
+  let membershipInFlight = null;
   let tickInFlight = null;
   let stopped = true;
   let enrichmentStopping = false;
@@ -114,6 +117,27 @@ function createService({
       logger?.warn?.('RabbitMQ connection lost; the service will reconnect on the next tick');
     }
   });
+  const membershipConsumer = new MembershipConsumer({
+    repository, rabbitmqUrl: config.rabbitmqUrl, logger
+  });
+
+  async function maintainMemberships() {
+    if (stopped || membershipInFlight) return membershipInFlight;
+    membershipInFlight = (async () => {
+      if (config.rabbitmqUrl && !membershipConsumer.channel) {
+        await membershipConsumer.start().catch(error =>
+          logger?.warn?.({ err: error }, 'Membership consumer will retry'));
+      }
+      await repository.reconcileMembershipBatch?.().catch(error =>
+        logger?.warn?.({ err: error }, 'Initial membership sync will retry'));
+    })().finally(() => { membershipInFlight = null; });
+    return membershipInFlight;
+  }
+
+  function scheduleMembershipMaintenance() {
+    maintainMemberships().catch(error =>
+      logger?.warn?.({ err: error }, 'Membership maintenance will retry'));
+  }
 
   function requireMessaging() {
     return messagingClient;
@@ -686,6 +710,9 @@ function createService({
     stats.startedAt = clock.now();
     const now = nowDate(clock.now());
     await ensureMessaging(now);
+    membershipTimer = setInterval(scheduleMembershipMaintenance, config.pollIntervalMs);
+    membershipTimer.unref?.();
+    scheduleMembershipMaintenance();
     timer = setInterval(() => {
       tick({ reason: 'poll' }).catch(() => {});
     }, config.pollIntervalMs);
@@ -716,6 +743,8 @@ function createService({
     heartbeatTimer = null;
     if (enrichmentTimer) clearInterval(enrichmentTimer);
     enrichmentTimer = null;
+    if (membershipTimer) clearInterval(membershipTimer);
+    membershipTimer = null;
     try {
       if (heartbeatInFlight) await heartbeatInFlight.catch(() => {});
     } catch { /* ignore */ }
@@ -726,6 +755,8 @@ function createService({
       if (enrichmentInFlight) await enrichmentInFlight.catch(() => {});
     } catch { /* ignore */ }
     try { await requireMessaging().close?.(); } catch { /* ignore */ }
+    await membershipInFlight?.catch(() => {});
+    await membershipConsumer.stop();
     try { await repository.releaseLeadership(LEADER_NAME, ownerId); } catch { /* ignore */ }
   }
 

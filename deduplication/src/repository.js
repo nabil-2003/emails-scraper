@@ -563,6 +563,36 @@ class DeduplicationRepository {
     this.pool = pool;
   }
 
+  async claimBusinessEvents(token, limit = 50) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.business_outbox o SET claim_token = $1,
+         lease_expires_at = NOW() + INTERVAL '1 minute', attempts = attempts + 1
+       WHERE o.event_id IN (
+         SELECT event_id FROM ${SCHEMA}.business_outbox
+         WHERE published_at IS NULL AND next_attempt_at <= NOW()
+           AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+         ORDER BY event_sequence LIMIT $2 FOR UPDATE SKIP LOCKED)
+       RETURNING *`, [token, limit]);
+    return result.rows;
+  }
+
+  async markBusinessEventPublished(eventId, token) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.business_outbox SET published_at = NOW(),
+         claim_token = NULL, lease_expires_at = NULL, last_error = NULL
+       WHERE event_id = $1 AND claim_token = $2 RETURNING event_id`, [eventId, token]);
+    return result.rowCount === 1;
+  }
+
+  async retryBusinessEvent(eventId, token, error, delayMs) {
+    await this.pool.query(
+      `UPDATE ${SCHEMA}.business_outbox SET claim_token = NULL,
+         lease_expires_at = NULL, next_attempt_at = NOW() + ($3::int * INTERVAL '1 millisecond'),
+         last_error = $4
+       WHERE event_id = $1 AND claim_token = $2`,
+      [eventId, token, delayMs, String(error).slice(0, 1000)]);
+  }
+
   async ping() {
     await this.pool.query('SELECT 1');
   }

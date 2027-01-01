@@ -3,6 +3,8 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+const { dedupeKey, deliveryPayload, enrichPayload } = require('./leads');
 
 const SCHEMA = 'email_copilot';
 
@@ -98,6 +100,249 @@ function batchToJson(row) {
 class EmailCopilotRepository {
   constructor(pool) {
     this.pool = pool;
+    this.membershipAvailable = false;
+  }
+
+  async membershipSourceAvailable() {
+    if (this.membershipAvailable) return true;
+    const result = await this.pool.query(
+      `SELECT to_regclass('copilot_scheduler.copilot_lead_members') IS NOT NULL AS ready`);
+    this.membershipAvailable = result.rows[0].ready;
+    return this.membershipAvailable;
+  }
+
+  async _cancelOrHoldBatch(client, batchId, now) {
+    const batch = await client.query(`SELECT * FROM ${SCHEMA}.delivery_batches
+      WHERE batch_id=$1 FOR UPDATE`, [batchId]);
+    if (!batch.rowCount || !['pending', 'retry'].includes(batch.rows[0].status)) return;
+    if (batch.rows[0].attempt === 0) {
+      await client.query(`UPDATE ${SCHEMA}.delivery_batches
+        SET status='cancelled', updated_at=$2 WHERE batch_id=$1`, [batchId, now]);
+      await client.query(`UPDATE ${SCHEMA}.delivery_candidates
+        SET status='pending', batch_id=NULL, updated_at=$2
+        WHERE batch_id=$1 AND status='batched'`, [batchId, now]);
+    } else {
+      await client.query(`UPDATE ${SCHEMA}.delivery_batches
+        SET status='partial', error='{"reason":"membership_changed_after_attempt"}'::jsonb,
+            updated_at=$2 WHERE batch_id=$1`, [batchId, now]);
+      await client.query(`UPDATE ${SCHEMA}.delivery_candidates
+        SET status='held_partial', updated_at=$2
+        WHERE batch_id=$1 AND status='batched'`, [batchId, now]);
+    }
+  }
+
+  async _reconcileParentBusiness(client, externalId, businessId, now) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [externalId, businessId]);
+    const parent = await client.query(`SELECT quota_exhausted_at, completed_announced_at
+      FROM ${SCHEMA}.external_copilots WHERE external_id=$1`, [externalId]);
+    const blocked = !parent.rowCount || parent.rows[0].quota_exhausted_at ||
+      parent.rows[0].completed_announced_at;
+    const leads = blocked ? { rows: [] } : await client.query(
+      `SELECT DISTINCT ON (l.business_id, lower(l.email))
+         l.business_id, l.email_id, l.email, l.company_name, l.website_url,
+         l.validation_status, l.association_status, l.quality_score,
+         c.child_id, c.source_query, b.phone_primary, b.address,
+         b.place_id_primary, b.website_url_primary
+       FROM ${SCHEMA}.child_copilots c
+       JOIN copilot_scheduler.copilot_lead_members l ON l.copilot_id=c.m08_copilot_id
+       LEFT JOIN deduplication.businesses b ON b.business_id=l.business_id
+       WHERE c.external_id=$1 AND l.business_id=$2::uuid
+       ORDER BY l.business_id, lower(l.email), c.scope_key, c.child_id`,
+      [externalId, businessId]);
+    const desired = new Map();
+    for (const lead of leads.rows) {
+      let payload = deliveryPayload({ companyName: lead.company_name,
+        email: lead.email, websiteUrl: lead.website_url }, lead.source_query);
+      payload = enrichPayload(payload, { phonePrimary: lead.phone_primary,
+        address: lead.address, placeIdPrimary: lead.place_id_primary,
+        websiteUrlPrimary: lead.website_url_primary });
+      if (!payload) continue;
+      const key = dedupeKey({ businessId, email: payload.email, companyName: payload.companyName });
+      desired.set(key, { lead, payload });
+    }
+    const batchIds = await client.query(
+      `SELECT DISTINCT batch_id FROM ${SCHEMA}.delivery_candidates
+       WHERE external_id=$1 AND business_id=$2 AND batch_id IS NOT NULL
+       ORDER BY batch_id`, [externalId, businessId]);
+    for (const row of batchIds.rows) {
+      await client.query(`SELECT batch_id FROM ${SCHEMA}.delivery_batches
+        WHERE batch_id=$1 FOR UPDATE`, [row.batch_id]);
+    }
+    const existing = await client.query(
+      `SELECT * FROM ${SCHEMA}.delivery_candidates
+       WHERE external_id=$1 AND business_id=$2 FOR UPDATE`, [externalId, businessId]);
+    let changed = 0;
+    for (const candidate of existing.rows) {
+      if (desired.has(candidate.dedupe_key)) {
+        const wanted = desired.get(candidate.dedupe_key);
+        if (candidate.status === 'batched' && candidate.batch_id &&
+            (!isDeepStrictEqual(candidate.payload, wanted.payload) ||
+             candidate.child_id !== wanted.lead.child_id)) {
+          await this._cancelOrHoldBatch(client, candidate.batch_id, now);
+        }
+        continue;
+      }
+      if (candidate.status === 'acknowledged' || candidate.status === 'invalidated' ||
+          candidate.status === 'quota_skipped') continue;
+      if (candidate.status === 'batched' && candidate.batch_id) {
+        await this._cancelOrHoldBatch(client, candidate.batch_id, now);
+      }
+      const invalidated = await client.query(`UPDATE ${SCHEMA}.delivery_candidates
+        SET status='invalidated', batch_id=NULL, updated_at=$2
+        WHERE candidate_id=$1 AND status IN ('pending','batched')`, [candidate.candidate_id, now]);
+      changed += invalidated.rowCount;
+    }
+    for (const [key, { lead, payload }] of desired) {
+      const result = await client.query(
+        `INSERT INTO ${SCHEMA}.delivery_candidates
+           (candidate_id, external_id, child_id, business_id, email_id,
+            dedupe_key, company_name, email, payload, status, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,'pending',$10,$10)
+         ON CONFLICT (external_id,dedupe_key) DO UPDATE SET
+           child_id=EXCLUDED.child_id, email_id=EXCLUDED.email_id,
+           company_name=EXCLUDED.company_name, email=EXCLUDED.email,
+           payload=EXCLUDED.payload,
+           status=CASE WHEN ${SCHEMA}.delivery_candidates.status='invalidated'
+             THEN 'pending' ELSE ${SCHEMA}.delivery_candidates.status END,
+           updated_at=EXCLUDED.updated_at
+         WHERE ${SCHEMA}.delivery_candidates.status IN ('pending','invalidated')
+           AND ROW(${SCHEMA}.delivery_candidates.child_id,
+                   ${SCHEMA}.delivery_candidates.email_id,
+                   ${SCHEMA}.delivery_candidates.company_name,
+                   ${SCHEMA}.delivery_candidates.email,
+                   ${SCHEMA}.delivery_candidates.payload,
+                   ${SCHEMA}.delivery_candidates.status)
+             IS DISTINCT FROM ROW(EXCLUDED.child_id, EXCLUDED.email_id,
+               EXCLUDED.company_name, EXCLUDED.email, EXCLUDED.payload, 'pending')
+         RETURNING candidate_id`,
+        [randomUUID(), externalId, lead.child_id, businessId, lead.email_id,
+          key, payload.companyName, payload.email, JSON.stringify(payload), now]);
+      changed += result.rowCount;
+    }
+    return changed;
+  }
+
+  async processMembershipEvent(event, now = new Date()) {
+    if (!event?.eventId || !event?.copilotId || !event?.businessId || event.schemaVersion !== 1) {
+      throw new TypeError('Invalid M08 membership event');
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const accepted = await client.query(
+        `INSERT INTO ${SCHEMA}.processed_membership_events
+           (event_id,copilot_id,business_id,processed_at)
+         VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING event_id`,
+        [event.eventId, event.copilotId, event.businessId, now]);
+      if (!accepted.rowCount) {
+        await client.query('COMMIT');
+        return { duplicate: true, changed: 0 };
+      }
+      const parents = await client.query(`SELECT DISTINCT external_id
+        FROM ${SCHEMA}.child_copilots WHERE m08_copilot_id=$1 ORDER BY external_id`,
+      [event.copilotId]);
+      let changed = 0;
+      for (const row of parents.rows) {
+        changed += await this._reconcileParentBusiness(client, row.external_id,
+          event.businessId, now);
+      }
+      await client.query('COMMIT');
+      return { duplicate: false, changed };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async syncChildMembershipBatch(childId, { limit = 50, now = new Date(), auditMs = 3600000 } = {}) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const childResult = await client.query(`SELECT * FROM ${SCHEMA}.child_copilots
+        WHERE child_id=$1 FOR UPDATE`, [childId]);
+      const child = childResult.rows[0];
+      if (!child?.m08_copilot_id) { await client.query('COMMIT'); return { complete: false, scanned: 0 }; }
+      const cursor = child.lead_cursor || {};
+      const eventCursor = cursor.mode === 'event';
+      if (eventCursor && cursor.scanComplete && cursor.scanFinishedAt &&
+          now.getTime() - new Date(cursor.scanFinishedAt).getTime() < auditMs) {
+        await client.query('COMMIT');
+        return { complete: true, scanned: 0 };
+      }
+      const phase = !eventCursor || cursor.scanComplete ? 'memberships' : (cursor.phase || 'memberships');
+      const after = !eventCursor || cursor.scanComplete ? null : (cursor.afterBusinessId || null);
+      let rows;
+      if (phase === 'memberships') {
+        rows = await client.query(`SELECT DISTINCT business_id
+          FROM copilot_scheduler.copilot_lead_members
+          WHERE copilot_id=$1 AND ($2::uuid IS NULL OR business_id > $2::uuid)
+          ORDER BY business_id LIMIT $3`, [child.m08_copilot_id, after, limit]);
+      } else {
+        rows = await client.query(`SELECT DISTINCT business_id FROM ${SCHEMA}.delivery_candidates
+          WHERE child_id=$1 AND business_id IS NOT NULL AND status <> 'acknowledged'
+            AND ($2::text IS NULL OR business_id > $2)
+          ORDER BY business_id LIMIT $3`, [childId, after, limit]);
+      }
+      let changed = 0;
+      for (const row of rows.rows) {
+        changed += await this._reconcileParentBusiness(client, child.external_id,
+          row.business_id, now);
+      }
+      const last = rows.rows.at(-1)?.business_id || null;
+      const nextPhase = rows.rowCount < limit && phase === 'memberships' ? 'candidates' : phase;
+      const complete = rows.rowCount < limit && phase === 'candidates';
+      const nextCursor = {
+        mode: 'event',
+        phase: nextPhase,
+        afterBusinessId: nextPhase !== phase || complete ? null : last,
+        scanComplete: complete,
+        scanStartedAt: !eventCursor || cursor.scanComplete || !cursor.scanStartedAt
+          ? now.toISOString() : cursor.scanStartedAt,
+        scanFinishedAt: complete ? now.toISOString() : null
+      };
+      await client.query(`UPDATE ${SCHEMA}.child_copilots
+        SET lead_cursor=$2::jsonb, updated_at=$3 WHERE child_id=$1`,
+      [childId, JSON.stringify(nextCursor), now]);
+      await client.query('COMMIT');
+      return { complete, scanned: rows.rowCount, changed };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally { client.release(); }
+  }
+
+  async hasUnprocessedMembershipEvents(externalId) {
+    const result = await this.pool.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM copilot_scheduler.outbox_events o
+         JOIN ${SCHEMA}.child_copilots c ON c.m08_copilot_id=o.copilot_id
+         WHERE c.external_id=$1 AND o.event_type='m08.membership.changed'
+           AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.processed_membership_events p
+             WHERE p.event_id=o.event_id)
+       ) AS pending`, [externalId]);
+    return result.rows[0].pending;
+  }
+
+  async markQuotaCandidates(externalId, now = new Date()) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cancelled = await client.query(`UPDATE ${SCHEMA}.delivery_batches
+        SET status='cancelled', updated_at=$2
+        WHERE external_id=$1 AND status='pending' AND attempt=0
+        RETURNING batch_id`, [externalId, now]);
+      const ids = cancelled.rows.map(row => row.batch_id);
+      await client.query(`UPDATE ${SCHEMA}.delivery_candidates
+        SET status='quota_skipped', batch_id=NULL, updated_at=$2
+        WHERE external_id=$1 AND
+          (status='pending' OR (status='batched' AND batch_id=ANY($3::uuid[])))`,
+      [externalId, now, ids]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally { client.release(); }
   }
 
   async ping() {
@@ -328,19 +573,28 @@ class EmailCopilotRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const requestBody = { leads: candidates.map((item) => item.payload) };
+      const current = await client.query(
+        `SELECT * FROM ${SCHEMA}.delivery_candidates
+         WHERE external_id=$1 AND candidate_id = ANY($2::uuid[]) AND status='pending'
+         ORDER BY created_at, candidate_id FOR UPDATE`,
+        [externalId, candidates.map(item => item.candidateId)]);
+      if (!current.rowCount) {
+        await client.query('COMMIT');
+        return null;
+      }
+      const requestBody = { leads: current.rows.map(item => item.payload) };
       const inserted = await client.query(
         `INSERT INTO ${SCHEMA}.delivery_batches
           (batch_id, external_id, status, request_body, next_attempt_at)
          VALUES ($1, $2, 'pending', $3::jsonb, $4) RETURNING *`,
         [batchId, externalId, JSON.stringify(requestBody), now]
       );
-      for (const candidate of candidates) {
+      for (const candidate of current.rows) {
         await client.query(
           `UPDATE ${SCHEMA}.delivery_candidates
            SET status = 'batched', batch_id = $2, updated_at = $3
            WHERE candidate_id = $1 AND status = 'pending'`,
-          [candidate.candidateId, batchId, now]
+          [candidate.candidate_id, batchId, now]
         );
       }
       await client.query('COMMIT');
@@ -362,6 +616,28 @@ class EmailCopilotRepository {
       [now]
     );
     return result.rows.map(batchToJson);
+  }
+
+  async prepareBatchForDelivery(batchId, now = new Date()) {
+    const businesses = await this.pool.query(
+      `SELECT DISTINCT external_id, business_id FROM ${SCHEMA}.delivery_candidates
+       WHERE batch_id=$1 AND status='batched' AND business_id IS NOT NULL
+       ORDER BY external_id, business_id`, [batchId]);
+    for (const row of businesses.rows) {
+      const client = await this.pool.connect();
+      try {
+        await client.query('BEGIN');
+        await this._reconcileParentBusiness(client, row.external_id, row.business_id, now);
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally { client.release(); }
+    }
+    const current = await this.pool.query(
+      `SELECT * FROM ${SCHEMA}.delivery_batches
+       WHERE batch_id=$1 AND status IN ('pending','retry')`, [batchId]);
+    return batchToJson(current.rows[0]);
   }
 
   async saveBatchResult(batchId, patch, now) {
@@ -440,9 +716,9 @@ class EmailCopilotRepository {
     const result = await this.pool.query(
       `SELECT
          (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_candidates
-          WHERE external_id = $1 AND status <> 'acknowledged') AS candidates,
+          WHERE external_id = $1 AND status NOT IN ('acknowledged','invalidated','quota_skipped')) AS candidates,
          (SELECT COUNT(*)::int FROM ${SCHEMA}.delivery_batches
-          WHERE external_id = $1 AND status <> 'acknowledged') AS batches`,
+          WHERE external_id = $1 AND status NOT IN ('acknowledged','cancelled')) AS batches`,
       [externalId]
     );
     return {

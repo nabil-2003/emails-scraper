@@ -6,6 +6,15 @@ const { randomUUID } = require('node:crypto');
 
 const SCHEMA = 'copilot_scheduler';
 
+function checkpointNow(options) {
+  if (!options || typeof options !== 'object' || options instanceof Date ||
+      Array.isArray(options) || !(options.now instanceof Date) ||
+      !Number.isFinite(options.now.getTime())) {
+    throw new TypeError('setCheckpoint requires { now: valid Date }');
+  }
+  return options.now;
+}
+
 function json(value, fallback = {}) {
   if (value === null || value === undefined) return fallback;
   return value;
@@ -1695,7 +1704,8 @@ class CopilotSchedulerRepository {
     return result.rows.map(checkpointToJson);
   }
 
-  async setCheckpoint(copilotId, checkpointKey, cursor, { now } = { now: new Date() }) {
+  async setCheckpoint(copilotId, checkpointKey, cursor, options) {
+    const now = checkpointNow(options);
     const result = await this.pool.query(
       `INSERT INTO ${SCHEMA}.checkpoints
          (copilot_id, checkpoint_key, cursor, updated_at)
@@ -1837,33 +1847,295 @@ class CopilotSchedulerRepository {
   // Business and lead membership
   // ---------------------------------------------------------------------------
 
+  async _reconcileBusinessLead(client, copilotId, businessId, now) {
+    // Serialize the bootstrap, late membership creation, and broker consumers
+    // for this one membership. Every pass reads current M06/M07 rows instead of
+    // applying an event payload that may have arrived out of order.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+      [copilotId, businessId]);
+    const current = await client.query(
+      `SELECT bm.status AS member_status, bm.membership_origin,
+              b.status AS business_status,
+              b.canonical_name, b.website_url_primary, b.country_code, b.city, b.merged_into
+       FROM ${SCHEMA}.copilot_business_members bm
+       JOIN deduplication.businesses b ON b.business_id = bm.business_id
+       WHERE bm.copilot_id = $1 AND bm.business_id = $2`, [copilotId, businessId]);
+    if (!current.rowCount) return 0;
+    const business = current.rows[0];
+    if (business.business_status === 'active') {
+      const links = await client.query(
+        `DELETE FROM ${SCHEMA}.membership_merge_links
+         WHERE copilot_id=$1 AND source_business_id=$2
+         RETURNING target_business_id`, [copilotId, businessId]);
+      for (const link of links.rows) {
+        const deactivated = await client.query(
+          `UPDATE ${SCHEMA}.copilot_business_members bm SET status='inactive', last_seen_at=$3
+           WHERE bm.copilot_id=$1 AND bm.business_id=$2
+             AND bm.membership_origin='merge'
+             AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.membership_merge_links l
+               WHERE l.copilot_id=$1 AND l.target_business_id=$2)
+           RETURNING business_id`, [copilotId, link.target_business_id, now]);
+        if (deactivated.rowCount) {
+          await this._reconcileBusinessLead(client, copilotId, link.target_business_id, now);
+        }
+      }
+    }
+    const linked = business.membership_origin === 'merge' &&
+      (await client.query(`SELECT 1 FROM ${SCHEMA}.membership_merge_links
+        WHERE copilot_id=$1 AND target_business_id=$2 LIMIT 1`,
+      [copilotId, businessId])).rowCount > 0;
+    const memberShouldBeActive = business.business_status === 'active' &&
+      (business.membership_origin === 'direct' || linked);
+    if (business.business_status === 'active') {
+      await client.query(
+        `UPDATE ${SCHEMA}.copilot_business_members
+         SET status=$8, canonical_name=$3, website_url=$4,
+             country_code=$5, city=$6, last_seen_at=$7
+         WHERE copilot_id=$1 AND business_id=$2
+           AND ROW(status, canonical_name, website_url, country_code, city)
+             IS DISTINCT FROM ROW($8, $3, $4, $5, $6)`,
+        [copilotId, businessId, business.canonical_name, business.website_url_primary,
+          business.country_code, business.city, now,
+          memberShouldBeActive ? 'active' : 'inactive']);
+      business.member_status = memberShouldBeActive ? 'active' : 'inactive';
+    }
+    if (business.business_status === 'merged' && business.merged_into) {
+      await client.query(
+        `INSERT INTO ${SCHEMA}.copilot_business_members
+           (copilot_id, business_id, status, source_plan_id, source_coverage_id,
+            canonical_name, country_code, city, website_url, first_seen_at, last_seen_at,
+            membership_origin)
+         SELECT bm.copilot_id, b.business_id, 'active', bm.source_plan_id,
+                bm.source_coverage_id, b.canonical_name, b.country_code, b.city,
+                b.website_url_primary, $3, $3, 'merge'
+         FROM ${SCHEMA}.copilot_business_members bm
+         JOIN deduplication.businesses b ON b.business_id = $2 AND b.status = 'active'
+         WHERE bm.copilot_id = $1 AND bm.business_id = $4
+         ON CONFLICT (copilot_id, business_id) DO NOTHING`,
+        [copilotId, business.merged_into, now, businessId]);
+      await client.query(
+        `INSERT INTO ${SCHEMA}.membership_merge_links
+           (copilot_id, source_business_id, target_business_id)
+         VALUES ($1,$2,$3) ON CONFLICT (copilot_id,source_business_id)
+         DO UPDATE SET target_business_id=EXCLUDED.target_business_id`,
+        [copilotId, businessId, business.merged_into]);
+    }
+    if (business.business_status !== 'active' && business.member_status === 'active') {
+      await client.query(
+        `UPDATE ${SCHEMA}.copilot_business_members SET status = 'inactive', last_seen_at = $3
+         WHERE copilot_id = $1 AND business_id = $2`, [copilotId, businessId, now]);
+    }
+    const eligible = business.business_status === 'active' && business.member_status === 'active';
+    const preferred = eligible ? await client.query(
+      `SELECT be.email_id, e.normalized_email AS email, e.validation_status,
+              be.status AS association_status, be.quality_score,
+              b.canonical_name AS company_name, w.normalized_url AS website_url,
+              be.best_source_url AS source_url
+       FROM deduplication.businesses b
+       JOIN LATERAL (
+         SELECT be2.* FROM email_extractor.business_emails be2
+         JOIN email_extractor.emails e2 ON e2.email_id = be2.email_id
+         WHERE be2.business_id = b.business_id
+           AND be2.status IN ('confirmed', 'likely')
+           AND e2.role NOT IN ('no_reply', 'technical')
+           AND e2.validation_status = 'domain_valid'
+         ORDER BY be2.quality_score DESC, e2.quality_score DESC, e2.normalized_email ASC
+         LIMIT 1
+       ) be ON TRUE
+       JOIN email_extractor.emails e ON e.email_id = be.email_id
+       LEFT JOIN deduplication.websites w ON w.website_id = be.website_id
+       WHERE b.business_id = $1 AND b.status = 'active'`, [businessId]) : { rows: [] };
+    const lead = preferred.rows[0] || null;
+    const removed = await client.query(
+      `DELETE FROM ${SCHEMA}.copilot_lead_members
+       WHERE copilot_id = $1 AND business_id = $2
+         AND ($3::uuid IS NULL OR email_id <> $3::uuid)
+       RETURNING email_id`, [copilotId, businessId, lead?.email_id || null]);
+    for (const row of removed.rows) {
+      await this._outbox(client, { eventType: 'm08.membership.changed', routingKey: 'membership.changed',
+        aggregateId: businessId, copilotId, now,
+        payload: { copilotId, businessId, emailId: row.email_id, action: 'removed' } });
+    }
+    let changed = removed.rowCount;
+    if (lead) {
+      const upsert = await client.query(
+        `INSERT INTO ${SCHEMA}.copilot_lead_members
+           (copilot_id, business_id, email_id, email, company_name, website_url,
+            source_url, validation_status, association_status, quality_score,
+            is_preferred, first_seen_at, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, $11, $11)
+         ON CONFLICT (copilot_id, business_id, email_id) DO UPDATE SET
+           email = EXCLUDED.email, company_name = EXCLUDED.company_name,
+           website_url = EXCLUDED.website_url, source_url = EXCLUDED.source_url,
+           validation_status = EXCLUDED.validation_status,
+           association_status = EXCLUDED.association_status,
+           quality_score = EXCLUDED.quality_score, is_preferred = TRUE,
+           last_seen_at = EXCLUDED.last_seen_at
+         WHERE ROW(${SCHEMA}.copilot_lead_members.email,
+                   ${SCHEMA}.copilot_lead_members.company_name,
+                   ${SCHEMA}.copilot_lead_members.website_url,
+                   ${SCHEMA}.copilot_lead_members.source_url,
+                   ${SCHEMA}.copilot_lead_members.validation_status,
+                   ${SCHEMA}.copilot_lead_members.association_status,
+                   ${SCHEMA}.copilot_lead_members.quality_score,
+                   ${SCHEMA}.copilot_lead_members.is_preferred)
+           IS DISTINCT FROM
+             ROW(EXCLUDED.email, EXCLUDED.company_name, EXCLUDED.website_url,
+                 EXCLUDED.source_url, EXCLUDED.validation_status,
+                 EXCLUDED.association_status, EXCLUDED.quality_score, TRUE)
+         RETURNING email_id`,
+        [copilotId, businessId, lead.email_id, lead.email, lead.company_name,
+          lead.website_url, lead.source_url, lead.validation_status,
+          lead.association_status, lead.quality_score, now]);
+      if (upsert.rowCount) {
+        changed += 1;
+        await this._outbox(client, { eventType: 'm08.membership.changed', routingKey: 'membership.changed',
+          aggregateId: businessId, copilotId, now,
+          payload: { copilotId, businessId, emailId: lead.email_id, action: 'upserted' } });
+      }
+    }
+    return changed;
+  }
+
+  async processMembershipEvent(event, source, { now = new Date() } = {}) {
+    if (!event || event.schemaVersion !== 1 || !event.eventId || !event.businessId) {
+      throw new TypeError('Invalid M06/M07 membership event');
+    }
+    return this.withTransaction(async (client) => {
+      const accepted = await client.query(
+        `INSERT INTO ${SCHEMA}.processed_messages
+           (message_id, routing_key, handler, processed_at)
+         VALUES ($1, $2, 'membership', $3)
+         ON CONFLICT (message_id) DO NOTHING RETURNING message_id`,
+        [event.eventId, source, now]);
+      if (!accepted.rowCount) return { duplicate: true, changed: 0 };
+      const members = await client.query(
+        `SELECT bm.copilot_id FROM ${SCHEMA}.copilot_business_members bm
+         JOIN ${SCHEMA}.copilots c ON c.copilot_id = bm.copilot_id
+         WHERE bm.business_id = $1 AND c.status NOT IN ('completed', 'failed', 'cancelled')
+         ORDER BY bm.copilot_id`, [event.businessId]);
+      let changed = 0;
+      for (const row of members.rows) {
+        changed += await this._reconcileBusinessLead(client, row.copilot_id, event.businessId, now);
+        if (source === 'm06.business.changed' && event.mergedInto) {
+          changed += await this._reconcileBusinessLead(client, row.copilot_id, event.mergedInto, now);
+        }
+      }
+      return { duplicate: false, changed };
+    });
+  }
+
+  async reconcileBusinessLeads(copilotId, businessIds, { now = new Date() } = {}) {
+    if (!businessIds?.length) return 0;
+    return this.withTransaction(async client => {
+      let changed = 0;
+      for (const businessId of [...new Set(businessIds)].sort()) {
+        changed += await this._reconcileBusinessLead(client, copilotId, businessId, now);
+      }
+      return changed;
+    });
+  }
+
+  async reconcileAllBusinessLeads(copilotId, { now = new Date(), batchSize = 100 } = {}) {
+    let cursor = null;
+    let changed = 0;
+    for (;;) {
+      const rows = await this.pool.query(
+        `SELECT business_id FROM ${SCHEMA}.copilot_business_members
+         WHERE copilot_id=$1 AND ($2::uuid IS NULL OR business_id > $2::uuid)
+         ORDER BY business_id LIMIT $3`, [copilotId, cursor, batchSize]);
+      if (!rows.rowCount) return changed;
+      changed += await this.reconcileBusinessLeads(copilotId,
+        rows.rows.map(row => row.business_id), { now });
+      cursor = rows.rows.at(-1).business_id;
+    }
+  }
+
+  async reconcileMembershipBatch({ limit = 50, now = new Date() } = {}) {
+    return this.withTransaction(async (client) => {
+      const state = await client.query(
+        `SELECT * FROM ${SCHEMA}.membership_sync_state WHERE name = 'initial' FOR UPDATE`);
+      const audit = state.rows[0]?.completed_at;
+      const syncName = audit ? 'audit' : 'initial';
+      const selected = audit ? await client.query(
+        `SELECT * FROM ${SCHEMA}.membership_sync_state WHERE name = 'audit' FOR UPDATE`) : state;
+      if (audit && selected.rows[0]?.completed_at &&
+          now.getTime() - selected.rows[0].completed_at.getTime() < 60 * 60 * 1000) {
+        return { completed: true, processed: 0 };
+      }
+      const cursor = selected.rows[0];
+      const rows = await client.query(
+        `SELECT bm.copilot_id, bm.business_id
+         FROM ${SCHEMA}.copilot_business_members bm
+         JOIN ${SCHEMA}.copilots c ON c.copilot_id = bm.copilot_id
+         WHERE c.status NOT IN ('completed', 'failed', 'cancelled')
+           AND ($1::text IS NULL OR (bm.copilot_id, bm.business_id) > ($1, $2::uuid))
+         ORDER BY bm.copilot_id, bm.business_id LIMIT $3`,
+        [cursor?.cursor_copilot_id || null, cursor?.cursor_business_id || null, limit]);
+      let changed = 0;
+      for (const row of rows.rows) {
+        changed += await this._reconcileBusinessLead(client, row.copilot_id, row.business_id, now);
+      }
+      const last = rows.rows.at(-1);
+      await client.query(
+        `UPDATE ${SCHEMA}.membership_sync_state SET cursor_copilot_id = $1,
+           cursor_business_id = $2, completed_at = CASE WHEN $3 THEN $4::timestamptz ELSE NULL END,
+           updated_at = $4 WHERE name = $5`,
+        [rows.rowCount < limit && syncName === 'audit' ? null
+          : last?.copilot_id || cursor?.cursor_copilot_id || null,
+          rows.rowCount < limit && syncName === 'audit' ? null
+            : last?.business_id || cursor?.cursor_business_id || null,
+          rows.rowCount < limit, now, syncName]);
+      return { completed: rows.rowCount < limit, processed: rows.rowCount, changed };
+    });
+  }
+
   async upsertBusinessMembers(copilotId, items, { now } = { now: new Date() }) {
     if (!Array.isArray(items) || items.length === 0) return 0;
     return this.withTransaction(async (client) => {
       let count = 0;
-      for (const item of items) {
+      for (const item of [...items].sort((a, b) =>
+        String(a?.businessId || '').localeCompare(String(b?.businessId || '')))) {
         if (!item || !item.businessId) continue;
-        await client.query(
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))',
+          [copilotId, item.businessId]);
+        const result = await client.query(
           `INSERT INTO ${SCHEMA}.copilot_business_members
-             (copilot_id, business_id, status, source_plan_id, source_coverage_id,
+             (copilot_id, business_id, status, membership_origin, source_plan_id, source_coverage_id,
               canonical_name, country_code, city, website_url,
               first_seen_at, last_seen_at)
-           VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $9)
+           VALUES ($1, $2, 'active', 'direct', $3, $4, $5, $6, $7, $8, $9, $9)
            ON CONFLICT (copilot_id, business_id) DO UPDATE SET
              status = 'active',
+             membership_origin = 'direct',
              source_plan_id = COALESCE(EXCLUDED.source_plan_id, ${SCHEMA}.copilot_business_members.source_plan_id),
              source_coverage_id = COALESCE(EXCLUDED.source_coverage_id, ${SCHEMA}.copilot_business_members.source_coverage_id),
              canonical_name = COALESCE(EXCLUDED.canonical_name, ${SCHEMA}.copilot_business_members.canonical_name),
              country_code = COALESCE(EXCLUDED.country_code, ${SCHEMA}.copilot_business_members.country_code),
              city = COALESCE(EXCLUDED.city, ${SCHEMA}.copilot_business_members.city),
              website_url = COALESCE(EXCLUDED.website_url, ${SCHEMA}.copilot_business_members.website_url),
-             last_seen_at = EXCLUDED.last_seen_at`,
+             last_seen_at = EXCLUDED.last_seen_at
+           WHERE ${SCHEMA}.copilot_business_members.status IS DISTINCT FROM 'active'
+              OR ${SCHEMA}.copilot_business_members.membership_origin IS DISTINCT FROM 'direct'
+              OR ${SCHEMA}.copilot_business_members.source_plan_id IS DISTINCT FROM
+                 COALESCE(EXCLUDED.source_plan_id, ${SCHEMA}.copilot_business_members.source_plan_id)
+              OR ${SCHEMA}.copilot_business_members.source_coverage_id IS DISTINCT FROM
+                 COALESCE(EXCLUDED.source_coverage_id, ${SCHEMA}.copilot_business_members.source_coverage_id)
+              OR ${SCHEMA}.copilot_business_members.canonical_name IS DISTINCT FROM
+                 COALESCE(EXCLUDED.canonical_name, ${SCHEMA}.copilot_business_members.canonical_name)
+              OR ${SCHEMA}.copilot_business_members.country_code IS DISTINCT FROM
+                 COALESCE(EXCLUDED.country_code, ${SCHEMA}.copilot_business_members.country_code)
+              OR ${SCHEMA}.copilot_business_members.city IS DISTINCT FROM
+                 COALESCE(EXCLUDED.city, ${SCHEMA}.copilot_business_members.city)
+              OR ${SCHEMA}.copilot_business_members.website_url IS DISTINCT FROM
+                 COALESCE(EXCLUDED.website_url, ${SCHEMA}.copilot_business_members.website_url)`,
           [
             copilotId, item.businessId, item.sourcePlanId || null, item.sourceCoverageId || null,
             item.canonicalName || null, item.countryCode || null, item.city || null,
             item.websiteUrl || null, now
           ]
         );
+        if (result.rowCount) await this._reconcileBusinessLead(client, copilotId, item.businessId, now);
         count += 1;
       }
       return count;
@@ -2143,5 +2415,6 @@ module.exports = {
   copilotToJson,
   stageToJson,
   leaseToJson,
-  externalJobToJson
+  externalJobToJson,
+  checkpointNow
 };

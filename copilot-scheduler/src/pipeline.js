@@ -43,7 +43,11 @@ const TRANSIENT_NETWORK_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
   '40001',
   '40P01',
-  '55P03'
+  '55P03',
+  '53300',
+  '57P01',
+  '57P02',
+  '57P03'
 ]);
 
 const AMBIGUOUS_CODES = new Set([
@@ -53,10 +57,10 @@ const AMBIGUOUS_CODES = new Set([
 ]);
 
 function serializeError(error) {
-  if (!error) return { code: 'UNKNOWN_ERROR', message: 'Unknown error', category: 'transient' };
+  if (!error) return { code: 'UNKNOWN_ERROR', message: 'Unknown error', category: 'permanent', retryable: false };
   const classified = classifyErrorRaw(error);
   return {
-    code: error.dependsOnCode || error.code || error.name || 'DEPENDENCY_ERROR',
+    code: classified.code,
     category: classified.category,
     message: error.message || String(error),
     service: error.service || null,
@@ -67,8 +71,24 @@ function serializeError(error) {
 
 function classifyErrorRaw(error) {
   const code = error?.dependsOnCode || error?.code || error?.cause?.code || '';
+  const databaseCodes = [error?.dependsOnCode, error?.code, error?.cause?.code]
+    .filter((value) => typeof value === 'string');
   if (OWNERSHIP_ERROR_CODES.has(code)) {
     return { category: 'ownership', retryable: true, code };
+  }
+  const integrityCode = databaseCodes.find((value) =>
+    /^[0-9A-Z]{5}$/.test(value) && /^(22|23|42|0A|28|3D|3F)/.test(value));
+  if (integrityCode) {
+    return { category: 'permanent', retryable: false, code: integrityCode };
+  }
+  if (error instanceof TypeError || error instanceof ReferenceError ||
+      error instanceof SyntaxError || error instanceof RangeError ||
+      error?.retryable === false) {
+    return { category: 'permanent', retryable: false, code: code || error?.name || 'INTERNAL_ERROR' };
+  }
+  const transientDatabaseCode = databaseCodes.find((value) => /^08[0-9A-Z]{3}$/.test(value));
+  if (transientDatabaseCode) {
+    return { category: 'transient', retryable: true, code: transientDatabaseCode };
   }
   if (error instanceof DependencyError) {
     const status = Number(error.httpStatusCode || error.statusCode || 502);
@@ -89,7 +109,7 @@ function classifyErrorRaw(error) {
   if (TRANSIENT_NETWORK_CODES.has(code)) {
     return { category: 'transient', retryable: true, code };
   }
-  return { category: 'transient', retryable: true, code: code || 'INTERNAL_ERROR' };
+  return { category: 'permanent', retryable: false, code: code || error?.name || 'INTERNAL_ERROR' };
 }
 
 function classifyError(error) {
@@ -575,11 +595,35 @@ function createPipeline({
   async function advanceGeographic(copilot, stage, now) {
     if (isStageDone(stage)) return { status: 'done', stage };
     const cp = stage.checkpoint || {};
+    async function waitForProvider(retryAt, providerCode = null) {
+      const deadline = toDate(retryAt, new Date(nowDate(now).getTime() + 60 * 60 * 1000));
+      await updateStageProgress(copilot.copilotId, 'geographic', {
+        status: 'waiting_for_dependencies', started: true,
+        checkpoint: { ...cp, providerRetryAt: deadline.toISOString() },
+        lastError: { code: 'PROVIDER_QUOTA_EXCEEDED', providerCode, retryAt: deadline }
+      }, now);
+      logger?.warn?.({ copilotId: copilot.copilotId, providerCode, retryAt: deadline },
+        'Geographic discovery waiting for GeoNames quota recovery');
+      return {
+        status: 'retry', stage: 'geographic',
+        retry: { status: 'retrying', nextAttemptAt: deadline },
+        error: { code: 'PROVIDER_QUOTA_EXCEEDED', providerCode, retryAt: deadline },
+        message: 'Geographic discovery waiting for provider quota recovery'
+      };
+    }
     if (copilot.city) {
-      const body = await clients.geographic.discoverCity({
-        city: copilot.city,
-        country: copilot.country
-      });
+      let body;
+      try {
+        body = await clients.geographic.discoverCity({
+          city: copilot.city,
+          country: copilot.country
+        });
+      } catch (error) {
+        if (error.dependsOnCode === 'PROVIDER_QUOTA_EXCEEDED' && error.details?.retryAt) {
+          return waitForProvider(error.details.retryAt, error.details.providerCode);
+        }
+        throw error;
+      }
       if (body.status === 'resolved') {
         const city = body.resolvedCity || {};
         if (!cp.cityResolved) {
@@ -690,7 +734,7 @@ function createPipeline({
       }),
       (value) => ['complete', 'complete_with_anomalies'].includes(value.status)
         ? 'completed'
-        : (value.status === 'partial' ? 'completed' : (value.status === 'failed' ? 'failed' : 'running'))
+        : (['partial', 'failed'].includes(value.status) ? 'failed' : 'running')
     );
     const metrics = {
       mode: 'country_discovery',
@@ -701,7 +745,8 @@ function createPipeline({
       anomalyCount: body.anomalyCount ?? 0,
       validLocations: body.retrievedValidLocations ?? null
     };
-    if (['complete', 'complete_with_anomalies', 'partial'].includes(body.status)) {
+    if (['complete', 'complete_with_anomalies'].includes(body.status) &&
+        body.publishedJobId === job.externalId) {
       const withAnomalies = body.status !== 'complete' || Number(body.anomalyCount || 0) > 0;
       const updated = await markStageDone(copilot.copilotId, 'geographic', {
         now,
@@ -721,7 +766,12 @@ function createPipeline({
       await repository.updateStage(copilot.copilotId, 'search_plan', { started: true }, { now });
       return { status: 'done', stage: updated };
     }
-    if (body.status === 'failed') {
+    if (body.status === 'waiting_provider') {
+      return waitForProvider(body.retryAt, body.providerCode);
+    }
+    if (body.status === 'failed' || body.status === 'partial' ||
+        (['complete', 'complete_with_anomalies'].includes(body.status) &&
+         body.publishedJobId !== job.externalId)) {
       await repository.updateExternalJob(job.externalJobId, {
         status: 'failed',
         lastError: body.error || { message: 'Geographic discovery failed' }
@@ -793,8 +843,8 @@ function createPipeline({
     if (plan.status === 'paused') {
       if (cp.resumeRequestedForAttempt !== stage.attemptCount) {
         await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
-        await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
-          ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
+        await checkpoints.updateStageCheckpoint(copilot.copilotId, 'search_plan', {
+          planId, resumeRequestedForAttempt: stage.attemptCount
         }, now);
         await repository.recordEvent(copilot.copilotId, 'search.plan_resumed', {
           stage: 'search_plan',
@@ -808,8 +858,8 @@ function createPipeline({
       if (cp.resumeRequestedForAttempt !== stage.attemptCount) {
         try {
           await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
-          await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
-            ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
+          await checkpoints.updateStageCheckpoint(copilot.copilotId, 'search_plan', {
+            planId, resumeRequestedForAttempt: stage.attemptCount
           }, now);
           await repository.recordEvent(copilot.copilotId, 'search.plan_resumed', {
             stage: 'search_plan',
@@ -1240,8 +1290,8 @@ function createPipeline({
         } catch (error) {
           if (!(error instanceof DependencyError && error.httpStatusCode === 409)) throw error;
         }
-        await repository.setCheckpoint(copilot.copilotId, 'stage:coverage', {
-          ...cp, planId, coverageMode: 'm04_plan', resumeRequestedForAttempt: stage.attemptCount
+        await checkpoints.updateStageCheckpoint(copilot.copilotId, 'coverage', {
+          planId, coverageMode: 'm04_plan', resumeRequestedForAttempt: stage.attemptCount
         }, now);
         return { status: 'active', stage };
       }
@@ -1739,10 +1789,17 @@ function createPipeline({
         }
       }
       const ids = extractionBusinessIds(job);
-      await refreshLeadMembers(copilot, null, now, {
-        jobId: job.status === 'completed' ? null : job.externalId,
-        businessIds: ids.length ? ids : null
-      });
+      if (job.status === 'completed' && repository.reconcileBusinessLeads) {
+        // Close the event publication gap before evaluating completion.
+        if (ids.length) await repository.reconcileBusinessLeads(copilot.copilotId, ids, { now });
+        else await repository.reconcileAllBusinessLeads(copilot.copilotId, { now });
+      } else if (!repository.reconcileBusinessLeads) {
+        // Compatibility for in-memory scheduler fixtures and older repository adapters.
+        await refreshLeadMembers(copilot, null, now, {
+          jobId: job.status === 'completed' ? null : job.externalId,
+          businessIds: ids.length ? ids : null
+        });
+      }
       refreshed.push(job);
     }
     cp.extractionResumePending = false;

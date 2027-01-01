@@ -5,6 +5,7 @@ const { createFixedClock } = require('../src/clock');
 const { loadConfig } = require('../src/config');
 const { createService } = require('../src/service');
 const { createMessaging } = require('../src/messaging');
+const { checkpointNow } = require('../src/repository');
 
 function clone(value) {
   if (value === undefined) return undefined;
@@ -792,7 +793,8 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       return enumerate(state.checkpoints.values()).filter((row) => row.copilotId === copilotId).map(clone);
     },
 
-    async setCheckpoint(copilotId, key, cursor, { now } = {}) {
+    async setCheckpoint(copilotId, key, cursor, options) {
+      const now = checkpointNow(options);
       const row = { copilotId, checkpointKey: key, cursor: clone(cursor || {}), updatedAt: nowDate(now) };
       state.checkpoints.set(checkpointKey(copilotId, key), row);
       return clone(row);
@@ -1062,6 +1064,7 @@ function createFakeClients() {
   const calls = [];
   const state = {
     geographicStatus: 'complete',
+    geographicRetryAt: null,
     cityResult: {
       status: 'resolved',
       resolvedCity: { name: 'Casablanca', geonameId: 2553604, boundary: { available: true } },
@@ -1093,7 +1096,8 @@ function createFakeClients() {
       getJobStatus: async (jobId) => {
         record('geographic.getJobStatus', [jobId]);
         return {
-          jobId, status: state.geographicStatus,
+          jobId, status: state.geographicStatus, publishedJobId: jobId,
+          retryAt: state.geographicRetryAt, providerCode: 19,
           completedPartitions: 1, pendingPartitions: 0, failedPartitions: 0,
           anomalyCount: state.geographicStatus === 'complete_with_anomalies' ? 1 : 0,
           retrievedValidLocations: 5, error: null

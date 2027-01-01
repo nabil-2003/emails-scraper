@@ -22,7 +22,7 @@ async function main() {
   try {
     await runMigrations(pool);
     await repository.markInterruptedJobs();
-    const geonames = createGeoNamesClient(config);
+    const geonames = createGeoNamesClient(config, null, setTimeout, { repository });
     const service = createDiscoveryService({
       repository,
       geonames,
@@ -32,6 +32,12 @@ async function main() {
     const resumedJobs = await service.resumePendingJobs();
     const app = createApp({ repository, service, config });
     await app.listen({ host: config.host, port: config.port });
+    const recoveryTimer = setInterval(() => {
+      service.resumePendingJobs().catch((error) => {
+        app.log.error({ err: error }, 'Could not resume due geographic discovery jobs');
+      });
+    }, 30_000);
+    recoveryTimer.unref();
     app.log.info(
       { host: config.host, port: config.port, resumedJobs },
       'Geographic discovery service listening'
@@ -39,6 +45,7 @@ async function main() {
 
     const shutdown = async (signal) => {
       app.log.info({ signal }, 'Shutting down');
+      clearInterval(recoveryTimer);
       await app.close();
       await service.shutdown();
       if (geonames.close) await geonames.close();

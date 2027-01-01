@@ -35,11 +35,21 @@ function loadConfig(env = process.env) {
   const httpConcurrency = integerEnv(env, 'EXTRACTOR_HTTP_CONCURRENCY', 20, 1, 200);
   const dnsConcurrency = integerEnv(env, 'EXTRACTOR_DNS_CONCURRENCY', 20, 1, 200);
   const browserConcurrency = integerEnv(env, 'EXTRACTOR_BROWSER_CONCURRENCY', 2, 1, 20);
+  const outboxLeaseSeconds = integerEnv(env, 'EXTRACTOR_OUTBOX_LEASE_SECONDS', 30, 5, 3600);
+  const outboxConfirmTimeoutMs = integerEnv(env, 'EXTRACTOR_OUTBOX_CONFIRM_TIMEOUT_MS', 10000, 1000, 120000);
+  if (outboxLeaseSeconds * 1000 <= outboxConfirmTimeoutMs) {
+    throw new Error('EXTRACTOR_OUTBOX_LEASE_SECONDS must exceed EXTRACTOR_OUTBOX_CONFIRM_TIMEOUT_MS');
+  }
   return {
     host: env.EXTRACTOR_HOST || '0.0.0.0',
     port: integerEnv(env, 'EXTRACTOR_PORT', 3007, 1, 65535),
     databaseUrl: env.DATABASE_URL || '',
     databasePoolSize: integerEnv(env, 'EXTRACTOR_DATABASE_POOL_SIZE', 10, 2, 100),
+    rabbitmqUrl: env.RABBITMQ_URL || '',
+    outboxPollMs: integerEnv(env, 'EXTRACTOR_OUTBOX_POLL_MS', 1000, 100, 60000),
+    outboxBatchSize: integerEnv(env, 'EXTRACTOR_OUTBOX_BATCH_SIZE', 100, 1, 1000),
+    outboxLeaseSeconds,
+    outboxConfirmTimeoutMs,
     workerId: env.EXTRACTOR_WORKER_ID || `email-extractor-${os.hostname()}-${process.pid}`,
     defaultBatchSize: integerEnv(env, 'EXTRACTOR_DEFAULT_BATCH_SIZE', 100, 1, 10000),
     algorithmVersion: env.EXTRACTOR_ALGORITHM_VERSION || 'm07-v1',

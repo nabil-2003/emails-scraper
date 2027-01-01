@@ -137,6 +137,11 @@ function createMessaging({
       }
     }
 
+    // Retain incremental membership events durably until M09 starts consuming
+    // them in T15.5; M08 must not consume its own downstream feed.
+    await channel.assertQueue('m08.membership.changes', { durable: true });
+    await channel.bindQueue('m08.membership.changes', EXCHANGES.main, 'membership.changed');
+
     await channel.assertQueue(QUEUES.retry, {
       durable: true,
       arguments: queueArgumentsFor(QUEUES.retry)

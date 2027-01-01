@@ -12,19 +12,31 @@ class GeoNamesError extends Error {
     this.code = options.quota
       ? 'PROVIDER_QUOTA_EXCEEDED'
       : 'GEONAMES_PROVIDER_ERROR';
+    this.retryAt = options.retryAt || null;
   }
 }
 
 function isQuotaFailure(message, providerCode, httpStatus) {
   return httpStatus === 429 ||
-    [11, 12, 13, 14, 18].includes(Number(providerCode)) ||
+    [11, 12, 13, 14, 18, 19].includes(Number(providerCode)) ||
     /quota|daily limit|hourly limit|monthly limit|credits exceeded|rate limit/i.test(message);
 }
 
-function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
+function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout,
+  { repository = null, clock = { now: () => new Date() } } = {}) {
   if (!config.geonamesUsername) throw new Error('GEONAMES_USERNAME is required');
   const transport = fetchImpl || createDohBackedFetch(config);
   let nextRequestAt = 0;
+
+  async function checkCooldown() {
+    if (!repository) return;
+    const cooldown = await repository.getProviderCooldown(config.geonamesUsername, clock.now());
+    if (cooldown) {
+      throw new GeoNamesError('GeoNames quota cooldown is active', {
+        providerCode: cooldown.provider_code, quota: true, retryAt: cooldown.retry_at
+      });
+    }
+  }
 
   async function waitForRateLimit() {
     const now = Date.now();
@@ -45,7 +57,9 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
 
     let attempt = 0;
     while (true) {
+      await checkCooldown();
       await waitForRateLimit();
+      await checkCooldown();
       if (onRequest) await onRequest();
       let response;
       try {
@@ -85,10 +99,15 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
           await backoff(attempt++);
           continue;
         }
+        const retryAt = quota && repository
+          ? await repository.setProviderCooldown(
+            config.geonamesUsername, providerCode, message, clock.now())
+          : null;
         throw new GeoNamesError(message, {
           providerCode,
           httpStatus: response.status,
           quota,
+          retryAt,
           permanent: !quota && !transient
         });
       }

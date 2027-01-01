@@ -1286,6 +1286,46 @@ class EmailExtractorRepository {
     );
   }
 
+  async updateJobQualityBatch(emailBest, websiteBest, businessBest) {
+    if (emailBest.size) {
+      await this.pool.query(
+        `UPDATE ${SCHEMA}.emails e SET
+           quality_score = GREATEST(e.quality_score, scores.quality_score), updated_at = NOW()
+         FROM UNNEST($1::uuid[], $2::double precision[]) AS scores(email_id, quality_score)
+         WHERE e.email_id = scores.email_id AND scores.quality_score > e.quality_score`,
+        [[...emailBest.keys()], [...emailBest.values()]]
+      );
+    }
+    if (websiteBest.size) {
+      const rows = [...websiteBest.values()];
+      await this.pool.query(
+        `UPDATE ${SCHEMA}.website_emails we SET
+           quality_score = GREATEST(we.quality_score, scores.quality_score), updated_at = NOW()
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::double precision[])
+           AS scores(website_id, email_id, quality_score)
+         WHERE we.website_id = scores.website_id AND we.email_id = scores.email_id
+           AND scores.quality_score > we.quality_score`,
+        [rows.map(row => row.websiteId), rows.map(row => row.emailId), rows.map(row => row.score)]
+      );
+    }
+    if (businessBest.size) {
+      const rows = [...businessBest.values()];
+      await this.pool.query(
+        `UPDATE ${SCHEMA}.business_emails be SET
+           quality_score = GREATEST(be.quality_score, scores.quality_score),
+           association_score = GREATEST(be.association_score, scores.association_score),
+           updated_at = NOW()
+         FROM UNNEST($1::uuid[], $2::uuid[], $3::double precision[], $4::double precision[])
+           AS scores(business_id, email_id, quality_score, association_score)
+         WHERE be.business_id = scores.business_id AND be.email_id = scores.email_id
+           AND (scores.quality_score > be.quality_score
+             OR scores.association_score > be.association_score)`,
+        [rows.map(row => row.businessId), rows.map(row => row.emailId),
+          rows.map(row => row.score), rows.map(row => row.associationScore)]
+      );
+    }
+  }
+
   async getJobQualityInputs(jobId, emailIds = null, { limit = 500, offset = 0 } = {}) {
     const result = await this.pool.query(
       `SELECT o.email_id, o.website_id, o.source_url, o.page_kind, o.extraction_method,
@@ -1473,12 +1513,12 @@ class EmailExtractorRepository {
 
   async getPendingEmailsForJob(jobId, limit = 200) {
     const result = await this.pool.query(
-      `SELECT DISTINCT e.* FROM ${SCHEMA}.emails e
-       JOIN ${SCHEMA}.email_observations o ON o.email_id = e.email_id
-       WHERE o.job_id = $1
-         AND (e.validation_status = 'pending'
+      `SELECT e.* FROM ${SCHEMA}.emails e
+       WHERE (e.validation_status = 'pending'
               OR (e.validation_status = 'temporary_failure'
                   AND (e.next_validation_at IS NULL OR e.next_validation_at <= NOW())))
+         AND EXISTS (SELECT 1 FROM ${SCHEMA}.email_observations o
+                     WHERE o.job_id = $1 AND o.email_id = e.email_id)
        ORDER BY e.normalized_email LIMIT $2`,
       [jobId, limit]
     );
@@ -1961,8 +2001,23 @@ class EmailExtractorRepository {
       ${lateral}
       JOIN ${SCHEMA}.emails e ON e.email_id = be.email_id
       LEFT JOIN deduplication.websites w ON w.website_id = be.website_id`;
+    // Counting qualified businesses does not need to sort and fetch each
+    // business's preferred email. A website filter is applied after choosing
+    // that email, so retain the lateral selection for that case.
+    const countFrom = websiteId ? `FROM deduplication.businesses b ${lateral}`
+      : `FROM deduplication.businesses b`;
+    const countEligibility = websiteId ? '' : ` AND EXISTS (
+      SELECT 1 FROM ${SCHEMA}.business_emails be2
+      JOIN ${SCHEMA}.emails e2 ON e2.email_id = be2.email_id
+      WHERE be2.business_id = b.business_id
+        AND be2.status IN ('confirmed', 'likely')
+        AND e2.role NOT IN ('no_reply', 'technical')
+        AND (${validationParam}::text = 'all' OR e2.validation_status = ${validationParam}::text)
+        AND (${minScoreParam}::double precision IS NULL OR be2.quality_score >= ${minScoreParam}::double precision)
+        ${jobCondition}
+    )`;
     const count = await this.pool.query(
-      `SELECT COUNT(*)::int AS total ${fromSql} ${whereSql}`,
+      `SELECT COUNT(*)::int AS total ${countFrom} ${whereSql}${countEligibility}`,
       params
     );
     const rows = await this.pool.query(
@@ -2068,56 +2123,68 @@ class EmailExtractorRepository {
 
   async getJobLiveMetrics(jobId) {
     const result = await this.pool.query(
-      `SELECT
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1) AS websites_total,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.emails e WHERE EXISTS (
-           SELECT 1 FROM ${SCHEMA}.email_observations o WHERE o.job_id=$1 AND o.email_id=e.email_id)
-           AND (e.validation_status='pending' OR (e.validation_status='temporary_failure'
-             AND (e.next_validation_at IS NULL OR e.next_validation_at<=NOW())))) AS validation_backlog,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.emails e WHERE EXISTS (
-           SELECT 1 FROM ${SCHEMA}.email_observations o WHERE o.job_id=$1 AND o.email_id=e.email_id)
-           AND e.validation_status='temporary_failure' AND e.next_validation_at>NOW()) AS validation_deferred,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'pending') AS websites_pending,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'running') AS websites_running,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'completed') AS websites_completed,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'failed') AS websites_failed,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'deferred') AS websites_deferred,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND status = 'skipped') AS websites_skipped,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1 AND is_social) AS websites_social,
-         (SELECT COUNT(DISTINCT website_id)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1) AS websites_discovered,
-         (SELECT COUNT(DISTINCT registered_domain)::int FROM ${SCHEMA}.website_tasks WHERE job_id = $1) AS unique_domains,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1) AS pages_discovered,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'pending') AS pages_pending,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'running') AS pages_running,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'completed') AS pages_completed,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'failed') AS pages_failed,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'skipped') AS pages_skipped,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND status = 'deferred') AS pages_deferred,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND cache_hit = TRUE) AS cache_hits,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND fetch_method = 'browser') AS browser_pages,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND fetch_method = 'http') AS http_pages,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.page_tasks WHERE job_id = $1 AND fetch_method = 'cache') AS cache_pages,
-         (SELECT COALESCE(SUM(response_bytes), 0)::bigint FROM ${SCHEMA}.page_tasks WHERE job_id = $1) AS bytes_downloaded,
-         (SELECT COALESCE(AVG(elapsed_ms), 0)::double precision FROM ${SCHEMA}.page_tasks
-          WHERE job_id = $1 AND elapsed_ms IS NOT NULL) AS avg_page_elapsed_ms,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.email_observations WHERE job_id = $1) AS raw_email_occurrences,
-         (SELECT COUNT(DISTINCT email_id)::int FROM ${SCHEMA}.email_observations WHERE job_id = $1) AS unique_emails,
-         (SELECT COUNT(DISTINCT website_id)::int FROM ${SCHEMA}.email_observations WHERE job_id = $1) AS websites_with_emails,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.anomalies WHERE job_id = $1) AS anomalies,
-         (SELECT COUNT(DISTINCT be.business_id)::int FROM ${SCHEMA}.business_emails be
-          JOIN ${SCHEMA}.email_observations o ON o.email_id = be.email_id AND o.website_id = be.website_id
-          WHERE o.job_id = $1 AND be.status IN ('confirmed', 'likely')) AS businesses_with_emails,
-         (SELECT COUNT(DISTINCT be.business_id)::int FROM ${SCHEMA}.business_emails be
-          JOIN ${SCHEMA}.email_observations o ON o.email_id = be.email_id AND o.website_id = be.website_id
-          WHERE o.job_id = $1 AND be.status IN ('confirmed', 'likely')
-            AND be.email_id IN (SELECT email_id FROM ${SCHEMA}.emails WHERE validation_status = 'domain_valid')) AS businesses_with_valid_emails,
-         (SELECT COUNT(DISTINCT be.business_id)::int FROM ${SCHEMA}.business_emails be
-          JOIN ${SCHEMA}.email_observations o ON o.email_id = be.email_id AND o.website_id = be.website_id
-          WHERE o.job_id = $1 AND be.status = 'uncertain') AS businesses_with_uncertain_emails,
-         (SELECT COUNT(*)::int FROM ${SCHEMA}.business_emails be
-          JOIN ${SCHEMA}.email_observations o ON o.email_id = be.email_id AND o.website_id = be.website_id
-          WHERE o.job_id = $1 AND be.status = 'uncertain') AS uncertain_associations
-      `,
+      `WITH website_stats AS (
+         SELECT COUNT(*)::int AS websites_total,
+           COUNT(*) FILTER (WHERE status = 'pending')::int AS websites_pending,
+           COUNT(*) FILTER (WHERE status = 'running')::int AS websites_running,
+           COUNT(*) FILTER (WHERE status = 'completed')::int AS websites_completed,
+           COUNT(*) FILTER (WHERE status = 'failed')::int AS websites_failed,
+           COUNT(*) FILTER (WHERE status = 'deferred')::int AS websites_deferred,
+           COUNT(*) FILTER (WHERE status = 'skipped')::int AS websites_skipped,
+           COUNT(*) FILTER (WHERE is_social)::int AS websites_social,
+           COUNT(DISTINCT website_id)::int AS websites_discovered,
+           COUNT(DISTINCT registered_domain)::int AS unique_domains
+         FROM ${SCHEMA}.website_tasks WHERE job_id = $1
+       ), page_stats AS (
+         SELECT COUNT(*)::int AS pages_discovered,
+           COUNT(*) FILTER (WHERE status = 'pending')::int AS pages_pending,
+           COUNT(*) FILTER (WHERE status = 'running')::int AS pages_running,
+           COUNT(*) FILTER (WHERE status = 'completed')::int AS pages_completed,
+           COUNT(*) FILTER (WHERE status = 'failed')::int AS pages_failed,
+           COUNT(*) FILTER (WHERE status = 'skipped')::int AS pages_skipped,
+           COUNT(*) FILTER (WHERE status = 'deferred')::int AS pages_deferred,
+           COUNT(*) FILTER (WHERE cache_hit = TRUE)::int AS cache_hits,
+           COUNT(*) FILTER (WHERE fetch_method = 'browser')::int AS browser_pages,
+           COUNT(*) FILTER (WHERE fetch_method = 'http')::int AS http_pages,
+           COUNT(*) FILTER (WHERE fetch_method = 'cache')::int AS cache_pages,
+           COALESCE(SUM(response_bytes), 0)::bigint AS bytes_downloaded,
+           COALESCE(AVG(elapsed_ms), 0)::double precision AS avg_page_elapsed_ms
+         FROM ${SCHEMA}.page_tasks WHERE job_id = $1
+       ), observation_stats AS (
+         SELECT COUNT(*)::int AS raw_email_occurrences,
+           COUNT(DISTINCT email_id)::int AS unique_emails,
+           COUNT(DISTINCT website_id)::int AS websites_with_emails
+         FROM ${SCHEMA}.email_observations WHERE job_id = $1
+       ), job_emails AS MATERIALIZED (
+         SELECT DISTINCT email_id FROM ${SCHEMA}.email_observations WHERE job_id = $1
+       ), email_validation AS MATERIALIZED (
+         SELECT e.email_id, e.validation_status, e.next_validation_at
+         FROM job_emails je JOIN ${SCHEMA}.emails e ON e.email_id = je.email_id
+       ), validation_stats AS (
+         SELECT COUNT(*) FILTER (WHERE e.validation_status = 'pending'
+           OR (e.validation_status = 'temporary_failure'
+             AND (e.next_validation_at IS NULL OR e.next_validation_at <= NOW())))::int AS validation_backlog,
+           COUNT(*) FILTER (WHERE e.validation_status = 'temporary_failure'
+             AND e.next_validation_at > NOW())::int AS validation_deferred
+         FROM email_validation e
+       ), association_stats AS (
+         SELECT COUNT(DISTINCT be.business_id) FILTER (WHERE be.status IN ('confirmed', 'likely'))::int
+             AS businesses_with_emails,
+           COUNT(DISTINCT be.business_id) FILTER (WHERE be.status IN ('confirmed', 'likely')
+             AND e.validation_status = 'domain_valid')::int AS businesses_with_valid_emails,
+           COUNT(DISTINCT be.business_id) FILTER (WHERE be.status = 'uncertain')::int
+             AS businesses_with_uncertain_emails,
+           COUNT(*) FILTER (WHERE be.status = 'uncertain')::int AS uncertain_associations
+         FROM ${SCHEMA}.email_observations o
+         JOIN ${SCHEMA}.business_emails be ON be.email_id = o.email_id AND be.website_id = o.website_id
+         LEFT JOIN email_validation e ON e.email_id = be.email_id
+         WHERE o.job_id = $1
+       )
+       SELECT website_stats.*, page_stats.*, observation_stats.*, validation_stats.*,
+         association_stats.*,
+         (SELECT COUNT(*)::int FROM ${SCHEMA}.anomalies WHERE job_id = $1) AS anomalies
+       FROM website_stats CROSS JOIN page_stats CROSS JOIN observation_stats
+         CROSS JOIN validation_stats CROSS JOIN association_stats`,
       [jobId]
     );
     const validation = await this.pool.query(
@@ -2145,6 +2212,48 @@ class EmailExtractorRepository {
       anomaliesByCode: Object.fromEntries(anomalies.rows.map((row) => [row.code, row.count])),
       terminationReasons: Object.fromEntries(terminations.rows.map((row) => [row.reason, row.count]))
     };
+  }
+
+  async claimLeadEvents(claimToken, limit, leaseSeconds) {
+    const result = await this.pool.query(
+      `WITH due AS (
+         SELECT event_id FROM ${SCHEMA}.lead_outbox
+         WHERE published_at IS NULL AND next_attempt_at <= NOW()
+           AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+         ORDER BY event_sequence
+         FOR UPDATE SKIP LOCKED LIMIT $2
+       )
+       UPDATE ${SCHEMA}.lead_outbox o
+       SET claim_token = $1, lease_expires_at = NOW() + ($3::int * INTERVAL '1 second')
+       FROM due WHERE o.event_id = due.event_id RETURNING o.*`,
+      [claimToken, limit, leaseSeconds]
+    );
+    return result.rows.sort((a, b) =>
+      BigInt(a.event_sequence) < BigInt(b.event_sequence) ? -1
+        : BigInt(a.event_sequence) > BigInt(b.event_sequence) ? 1 : 0);
+  }
+
+  async markLeadEventPublished(eventId, claimToken) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.lead_outbox SET published_at = NOW(),
+         claim_token = NULL, lease_expires_at = NULL, last_error = NULL
+       WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL
+       RETURNING event_id`,
+      [eventId, claimToken]
+    );
+    return result.rowCount === 1;
+  }
+
+  async retryLeadEvent(eventId, claimToken, error, delayMs) {
+    const result = await this.pool.query(
+      `UPDATE ${SCHEMA}.lead_outbox SET attempts = attempts + 1,
+         next_attempt_at = NOW() + ($4::int * INTERVAL '1 millisecond'),
+         claim_token = NULL, lease_expires_at = NULL, last_error = $3
+       WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL
+       RETURNING event_id`,
+      [eventId, claimToken, String(error).slice(0, 2000), delayMs]
+    );
+    return result.rowCount === 1;
   }
 
   async getServiceMetrics() {
