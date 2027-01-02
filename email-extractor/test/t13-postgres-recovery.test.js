@@ -218,9 +218,13 @@ test('persisted extraction jobs recover incrementally across repeated real Postg
       await wait(200);
       assert.equal((await repo.getJob(pressureWave[0])).status, 'queued');
       simulatedLoad.heapRatio = 0.2;
-      await wait(300);
-      await service.dispatchJobs();
-      assert.ok(service.httpPool.snapshot().limit > reducedCapacity);
+      const recoveryDeadline = Date.now() + service.httpPool.intervalMs * 4;
+      while (service.httpPool.snapshot().limit <= reducedCapacity && Date.now() < recoveryDeadline) {
+        await service.dispatchJobs();
+        await wait(25);
+      }
+      assert.ok(service.httpPool.snapshot().limit > reducedCapacity,
+        JSON.stringify({ reducedCapacity, pool: service.httpPool.snapshot(), simulatedLoad }));
       await waitForWave(pressureWave);
       await service.stop();
       const largeBusinessId = randomUUID();

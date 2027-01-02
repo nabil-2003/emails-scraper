@@ -107,7 +107,7 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
       if (quotaWakeTimer) clearTimeout(quotaWakeTimer);
       quotaWakeTimer = null;
       if (delay === null) return;
-      const timeout = delay <= 0 ? 5000 : Math.min(delay, 2_147_483_647);
+      const timeout = Math.max(1, Math.min(delay, 2_147_483_647));
       quotaWakeTimer = setTimeout(() => {
         quotaWakeTimer = null;
         void resumePendingJobs();

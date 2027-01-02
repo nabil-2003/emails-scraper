@@ -152,7 +152,7 @@ class AdaptiveSemaphore {
       Boolean(load.activeSwapPressure) || Number(load.ioPressureSomeAvg10 || 0) > 60;
     // Pressure must reduce admission even when no request has completed yet.
     // Conversely, an idle pool must be able to regain capacity after GC.
-    if (sample < 4 && !resourcePressure && !(sample === 0 && this.semaphore.max < this.max)) return;
+    if (sample < 4 && !resourcePressure && this.semaphore.max >= this.max) return;
     const failureRate = sample ? this.failures / sample : 0;
     const rateLimitRate = sample ? this.rateLimitErrors / sample : 0;
     const avgLatency = sample ? this.totalLatencyMs / sample : 0;
