@@ -90,6 +90,103 @@ test('domain backoff is reported immediately and does not occupy a waiter', asyn
   acquired();
 });
 
+test('domain backoff deferral does not consume a page attempt', async () => {
+  const releases = [];
+  const failures = [];
+  const service = Object.create(ExtractionService.prototype);
+  Object.assign(service, {
+    clock: () => 1000,
+    config: { workerId: 'worker-1', cacheFreshnessHours: 0 },
+    reserveDomain: () => ({ delayMs: 5000 }),
+    repository: {
+      releasePageTask: async (id, options) => releases.push({ id, options }),
+      failPageTask: async (id, options) => failures.push({ id, options })
+    }
+  });
+
+  const outcome = await service.processPageTask(
+    { job_id: 'job-1' },
+    { task_id: 'site-1', website_id: 'website-1', hostname: 'slow.example', registered_domain: 'slow.example' },
+    { page_task_id: 'page-1', normalized_url: 'https://slow.example/', lease_generation: 7 },
+    { abort: new AbortController(), refresh: false }
+  );
+
+  assert.deepEqual(outcome, { deferred: true });
+  assert.deepEqual(releases, [{
+    id: 'page-1',
+    options: {
+      decrementAttempt: true,
+      nextAttemptAt: '1970-01-01T00:00:06.000Z',
+      metadata: { retryDelayMs: 5000, deferred: true },
+      workerId: 'worker-1',
+      leaseGeneration: 7
+    }
+  }]);
+  assert.deepEqual(failures, []);
+});
+
+test('browser fallback deferral caches the HTTP result and releases its attempt', async () => {
+  const releases = [];
+  const failures = [];
+  const cacheWrites = [];
+  const service = Object.create(ExtractionService.prototype);
+  Object.assign(service, {
+    clock: () => 1000,
+    config: { workerId: 'worker-1' },
+    fetchWithBrowser: async () => ({
+      deferred: true,
+      retryAfterMs: 5000,
+      reason: 'domain_backoff'
+    }),
+    writeCacheSuccess: async (input) => cacheWrites.push(input),
+    repository: {
+      releasePageTask: async (id, options) => releases.push({ id, options }),
+      failPageTask: async (id, options) => failures.push({ id, options })
+    }
+  });
+  const pageTask = {
+    page_task_id: 'page-1',
+    normalized_url: 'https://slow.example/',
+    lease_generation: 7,
+    page_kind: 'homepage'
+  };
+  const httpResult = { ok: true, status: 200, html: '<html></html>' };
+
+  const outcome = await service.maybeRenderWithBrowser({
+    job: { job_id: 'job-1' },
+    websiteTask: { task_id: 'site-1' },
+    pageTask,
+    control: { abort: new AbortController() },
+    hostname: 'slow.example',
+    extractOptions: {},
+    result: httpResult,
+    extraction: {},
+    fetchMethod: 'http',
+    isJsRendered: false,
+    browserFallbackPending: true
+  });
+
+  assert.deepEqual(outcome, { deferred: true, retryAfterMs: 5000 });
+  assert.equal(cacheWrites.length, 1);
+  assert.equal(cacheWrites[0].result, httpResult);
+  assert.deepEqual(releases, [{
+    id: 'page-1',
+    options: {
+      decrementAttempt: true,
+      workerId: 'worker-1',
+      leaseGeneration: 7,
+      nextAttemptAt: '1970-01-01T00:00:06.000Z',
+      metadata: {
+        browserFallbackPending: true,
+        retryDelayMs: 5000,
+        deferred: true,
+        reason: 'domain_backoff'
+      }
+    }
+  }]);
+  assert.deepEqual(failures, []);
+});
+
 test('shared website slots stay bounded across two extraction loops', async () => {
   const slots = new Semaphore(1);
   let active = 0;

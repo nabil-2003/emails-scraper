@@ -88,6 +88,9 @@ function createScheduler({
     if (copilot.userPaused) return false;
     if (copilot.status === 'paused') return true; // scheduler-preempted copilot awaiting its next turn
     if (['queued', 'waiting_for_resources', 'draining'].includes(copilot.status)) return true;
+    if (copilot.status === 'waiting_for_dependencies') {
+      return Boolean(copilot.retryAfter && ms(copilot.retryAfter) <= now.getTime());
+    }
     if (copilot.status === 'retrying') {
       return !copilot.retryAfter || ms(copilot.retryAfter) <= now.getTime();
     }

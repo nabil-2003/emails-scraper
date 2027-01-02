@@ -349,6 +349,46 @@ function createService({
     const afterAdvance = await repository.getCopilot(copilot.copilotId);
     if (afterAdvance?.userPaused || afterAdvance?.cancelRequested || result.status === 'paused') return;
 
+    if (result.status === 'dependency_wait' && result.stage === 'geographic') {
+      const retryAt = new Date(result.retryAt);
+      if (!Number.isFinite(retryAt.getTime())) {
+        throw new Error('Geographic quota wait returned an invalid retry timestamp');
+      }
+      const finalized = await repository.finalizeLease({
+        leaseId: lease.leaseId,
+        state: 'released',
+        copilotStatus: 'waiting_for_dependencies',
+        reason: 'geographic_quota_wait',
+        enqueue: true,
+        patch: {
+          retryAfter: retryAt,
+          lastError: null,
+          blockingReason: null,
+          pauseReason: null
+        },
+        details: {
+          stage: 'geographic',
+          geographicJobId: result.geographicJobId,
+          reason: result.reason,
+          period: result.period,
+          providerCode: result.providerCode,
+          retryAt
+        },
+        eventType: 'copilot.geographic_quota_wait',
+        outboxType: 'copilot.schedule',
+        now
+      });
+      summary.leases.push({
+        leaseId: lease.leaseId,
+        copilotId: copilot.copilotId,
+        state: finalized?.lease?.state || 'released',
+        result: 'geographic_quota_wait',
+        geographicJobId: result.geographicJobId,
+        retryAt
+      });
+      return;
+    }
+
     if (result.status === 'completed') {
       const released = await pipeline.releaseDiscovery(copilot, lease, now, result);
       summary.leases.push({ leaseId: lease.leaseId, copilotId: lease.copilotId,
@@ -555,6 +595,32 @@ function createService({
       stats.lastTickReason = reason;
       stats.lastSummary = summary;
       return summary;
+    }
+
+    if (repository.listActiveScrapeGroups && repository.observeActiveScrapeGroups) {
+      const activeGroups = await repository.listActiveScrapeGroups(now);
+      summary.scrapeBudget = await repository.observeActiveScrapeGroups(activeGroups, {
+        now,
+        ownerId,
+        budgetMs: config.activeScrapeBudgetMs || 90 * 60000,
+        maxGapMs: Math.max((config.pollIntervalMs || 2000) * 3,
+          (config.leaseRenewIntervalMs || 10000) * 2)
+      });
+      for (const due of await repository.listDueScrapeBudgetCompletions(now)) {
+        try {
+          const result = await completeCopilot(due.copilotId, { reason: 'time_budget_exhausted' });
+          await repository.clearScrapeBudgetCompletionRetry(due.schedulingGroup, now);
+          logger?.info?.({ copilotId: due.copilotId, schedulingGroup: due.schedulingGroup,
+            consumedMs: due.consumedMs, budgetMs: due.budgetMs, status: result.status },
+          'Active scraping budget reached; cooperative completion requested');
+        } catch (error) {
+          await repository.deferScrapeBudgetCompletion(due.schedulingGroup, {
+            now, baseMs: config.retryBaseMs, maxMs: config.retryMaxDelayMs
+          });
+          logger?.warn?.({ err: error, copilotId: due.copilotId,
+            schedulingGroup: due.schedulingGroup }, 'Active scraping budget completion deferred');
+        }
+      }
     }
 
     summary.recovered = await recovery.reconcile({ now, skipCopilots: pipelineBusy });
@@ -909,14 +975,15 @@ function createService({
 
   async function getCopilotProgress(copilotId) {
     const copilot = await requireCopilot(copilotId);
-    const [stages, completion, workState, queuePosition, activeLease, businesses, leads] = await Promise.all([
+    const [stages, completion, workState, queuePosition, activeLease, businesses, leads, scrapeBudget] = await Promise.all([
       repository.getStages(copilotId),
       pipeline.completionStatus(copilotId),
       pipeline.getWorkState(copilotId),
       getQueuePosition(copilotId),
       repository.getActiveLeaseForCopilot(copilotId),
       repository.countBusinessMembers(copilotId),
-      repository.countLeadMembers(copilotId)
+      repository.countLeadMembers(copilotId),
+      repository.getScrapeBudgetForCopilot?.(copilotId) || null
     ]);
     return {
       copilotId,
@@ -925,6 +992,7 @@ function createService({
       completionReason: copilot.completionReason,
       externalCompletionRequested: copilot.externalCompletionRequested,
       cumulativeDiscoveryMs: copilot.cumulativeDiscoveryMs,
+      activeScrapeBudget: scrapeBudget,
       queuePosition,
       activeLease,
       workState,
@@ -1005,6 +1073,11 @@ function createService({
       nextOffset: keyset ? null : (offset + page.items.length < page.total ? offset + page.items.length : null),
       nextAfterEmailId: keyset && last ? last.emailId : null
     };
+  }
+
+  async function getCopilotLeadRevision(copilotId) {
+    await requireCopilot(copilotId);
+    return { copilotId, revision: await repository.getLeadMemberRevision(copilotId) };
   }
 
   async function listCopilotBusinesses(copilotId, { limit = 100, offset = 0 } = {}) {
@@ -1144,6 +1217,7 @@ function createService({
 
   async function resumeCopilot(copilotId) {
     const copilot = await requireCopilot(copilotId);
+    const now = clock.now();
     if (TERMINAL_STATUSES.has(copilot.status)) {
       throw new ConflictError(
         `Copilot in status ${copilot.status} cannot be resumed`,
@@ -1156,6 +1230,31 @@ function createService({
         'PAUSE_IN_PROGRESS'
       );
     }
+    const geographic = await repository.getStage(copilotId, 'geographic');
+    const quotaWait = geographic?.checkpoint?.quotaWait;
+    const quotaRetryAt = quotaWait?.retryAt ? new Date(quotaWait.retryAt) : null;
+    if (quotaRetryAt && Number.isFinite(quotaRetryAt.getTime()) &&
+        quotaRetryAt.getTime() > now.getTime()) {
+      const waiting = copilot.status === 'waiting_for_dependencies' && !copilot.userPaused
+        ? copilot
+        : await repository.transitionCopilot(copilotId, 'waiting_for_dependencies', {
+          reason: 'geographic_quota_wait',
+          details: {
+            geographicJobId: geographic.checkpoint.geographicJobId,
+            retryAt: quotaRetryAt
+          },
+          patch: {
+            userPaused: false,
+            pauseReason: null,
+            blockingReason: null,
+            retryAfter: quotaRetryAt
+          },
+          eventType: 'copilot.geographic_quota_wait_restored',
+          now
+        });
+      await repository.enqueueCopilot(copilotId, { now });
+      return { ...(waiting || copilot), accepted: true };
+    }
     if (['queued', 'running', 'draining'].includes(copilot.status) && !copilot.userPaused) {
       return { ...copilot, accepted: true };
     }
@@ -1166,7 +1265,6 @@ function createService({
         'INVALID_COPILOT_STATE'
       );
     }
-    const now = clock.now();
     await repository.clearBlockingConditions(copilotId, { now });
     await pipeline.setWorkState(copilotId, {
       needsResume: true,
@@ -1279,7 +1377,9 @@ function createService({
         'INVALID_COPILOT_STATE'
       );
     }
-    if (copilot.status === 'pausing' && reason !== 'quota_reached') {
+    const immediateCompletion = reason === 'quota_reached' || reason === 'time_budget_exhausted';
+    const completionType = reason === 'quota_reached' ? 'external' : 'natural';
+    if (copilot.status === 'pausing' && !immediateCompletion) {
       throw new ConflictError(
         'Copilot is pausing; resume it before requesting external completion',
         'PAUSE_IN_PROGRESS'
@@ -1287,19 +1387,19 @@ function createService({
     }
     const now = clock.now();
     const lease = await repository.getActiveLeaseForCopilot(copilotId);
-    if (lease?.state === 'releasing' && reason !== 'quota_reached') {
+    if (lease?.state === 'releasing' && !immediateCompletion) {
       throw new ConflictError(
         'Copilot is releasing its worker; resume it before requesting external completion',
         'PAUSE_IN_PROGRESS'
       );
     }
-    if (reason === 'quota_reached') {
+    if (immediateCompletion) {
       if (lease?.state === 'releasing') {
         const updated = await repository.updateCopilot(copilotId, {
           externalCompletionRequested: true,
           externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
-          completionType: 'external',
-          completionReason: 'quota_reached',
+          completionType,
+          completionReason: reason,
           userPaused: false,
           cancelRequested: false,
           blockingReason: null,
@@ -1314,18 +1414,18 @@ function createService({
       if (lease) {
         const result = await repository.markLeaseReleasing({
           leaseId: lease.leaseId,
-          reason: 'quota_reached',
+          reason,
           patch: {
             externalCompletionRequested: true,
             externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
-            completionType: 'external',
-            completionReason: 'quota_reached',
+            completionType,
+            completionReason: reason,
             userPaused: false,
             cancelRequested: false,
             blockingReason: null,
             retryAfter: null
           },
-          details: { leaseId: lease.leaseId, completionType: 'external', completionReason: 'quota_reached' },
+          details: { leaseId: lease.leaseId, completionType, completionReason: reason },
           now
         });
         if (!result) {
@@ -1333,7 +1433,7 @@ function createService({
         }
         return { ...result.copilot, accepted: true, leaseId: lease.leaseId };
       }
-      const claimed = await repository.beginQuotaCompletion(copilotId, { now });
+      const claimed = await repository.beginQuotaCompletion(copilotId, { now, reason });
       if (claimed?.lease) {
         return completeCopilot(copilotId, { reason });
       }
@@ -1344,13 +1444,13 @@ function createService({
       await repository.clearBlockingConditions(copilotId, { now });
       await repository.removeFromQueue(copilotId);
       const updated = await repository.transitionCopilot(copilotId, 'completed', {
-        reason: 'quota_reached',
-        details: { previousStatus: copilot.status, completionType: 'external', completionReason: 'quota_reached' },
+        reason,
+        details: { previousStatus: copilot.status, completionType, completionReason: reason },
         patch: {
           externalCompletionRequested: true,
           externalCompletionRequestedAt: copilot.externalCompletionRequestedAt || now,
-          completionType: 'external',
-          completionReason: 'quota_reached',
+          completionType,
+          completionReason: reason,
           userPaused: false,
           cancelRequested: false,
           pauseReason: null,
@@ -1360,7 +1460,7 @@ function createService({
           finishedAt: now
         },
         eventType: 'copilot.completed',
-        eventMessage: 'Copilot completed because external backend quota was reached',
+        eventMessage: `Copilot completed: ${reason}`,
         outboxType: 'copilot.completed',
         routingKey: ROUTING_KEYS.scheduler,
         now
@@ -1577,6 +1677,7 @@ function createService({
     getCopilotProgress,
     getCopilotMetrics,
     listCopilotLeads,
+    getCopilotLeadRevision,
     listCopilotBusinesses,
     listCopilotEvents,
     listCopilotAnomalies,

@@ -1102,6 +1102,23 @@ class EmailExtractorRepository {
     return result.rows[0] || null;
   }
 
+  async compactParsedCacheHtmlBatch(limit = 50) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
+    const result = await this.pool.query(
+      `WITH selected AS (
+         SELECT cache_key FROM ${SCHEMA}.crawl_cache
+         WHERE html IS NOT NULL
+           AND jsonb_typeof(extraction->'occurrences') = 'array'
+           AND jsonb_typeof(extraction->'metadata') = 'object'
+         ORDER BY cache_key LIMIT $1 FOR UPDATE SKIP LOCKED
+       )
+       UPDATE ${SCHEMA}.crawl_cache c SET html = NULL
+       FROM selected WHERE c.cache_key = selected.cache_key`,
+      [limit]
+    );
+    return result.rowCount;
+  }
+
   async upsertCacheSuccess({
     normalizedUrl, httpStatus, finalUrl, redirectChain = [], contentType, fetchMethod,
     html = null, htmlBytes = null, contentHash = null, extraction = {}, expiresAt

@@ -136,6 +136,51 @@ test('active and running copilots map to deterministic M08 children with one sch
   assert.equal(JSON.stringify(subscriptions).includes('super-secret-key'), false);
 });
 
+test('quota completion waits for an ambiguous earlier delivery acknowledgement', async () => {
+  const harness = createHarness({ copilots: [{
+    id: 77, status: 'active',
+    targetAudience: { searchQuery: 'Dentists', country: 'Morocco', city: 'Rabat', locations: [] }
+  }] });
+  await harness.service.tick();
+  const parent = harness.repository.state.externals.get('77');
+  parent.quotaExhaustedAt = harness.time.now();
+  harness.repository.state.batches.set('ambiguous-batch', {
+    batchId: 'ambiguous-batch', externalId: '77', status: 'retry', attempt: 1,
+    error: { category: 'ambiguous', ambiguous: true },
+    nextAttemptAt: harness.time.now(), requestBody: { leads: [] }
+  });
+  await harness.service.tick();
+  assert.equal((await harness.repository.getExternalCopilot('77')).completedAnnouncedAt, undefined);
+  assert.equal(harness.mock.state.complete.length, 0);
+  assert.equal(await harness.repository.countAmbiguousQuotaBatches('77'), 1);
+});
+
+test('unchanged M08 lead revision skips full M09 scans and a new revision resumes scanning', async () => {
+  const harness = createHarness({ copilots: [{
+    id: 78, status: 'active',
+    targetAudience: { searchQuery: 'Dentists', country: 'Morocco', city: 'Rabat', locations: [] }
+  }] });
+  let revision = '0';
+  let scans = 0;
+  const listLeads = harness.scheduler.listLeads.bind(harness.scheduler);
+  harness.scheduler.listLeads = async (...args) => { scans += 1; return listLeads(...args); };
+  harness.scheduler.getLeadRevision = async () => ({ revision });
+  await harness.service.tick();
+  const firstScanCount = scans;
+  assert.ok(firstScanCount > 0);
+  await harness.service.tick();
+  assert.equal(scans, firstScanCount, 'same committed revision must not scan the collection again');
+  const childId = 'm09:78:MA:rabat';
+  harness.scheduler.leads.set(childId, [lead(78)]);
+  revision = '1';
+  await harness.service.tick();
+  assert.ok(scans > firstScanCount);
+  assert.equal((await harness.repository.listCandidates('78')).length, 1);
+  const afterChange = scans;
+  await harness.service.tick();
+  assert.equal(scans, afterChange);
+});
+
 test('more than 100 leads are delivered in batches and duplicate scopes are not sent twice', async () => {
   const harness = createHarness({
     copilots: [{

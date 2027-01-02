@@ -2,6 +2,14 @@
 
 An independent Node.js/Fastify service that discovers GeoNames populated places (`featureClass=P`), validates and deduplicates results, checkpoints them in PostgreSQL, reconciles country-wide coverage, and publishes versioned country datasets. It does not contain lead-search, keyword, scheduling, maps-scraping, or email logic.
 
+## V1 operational lifecycle
+
+`COPILOT_ACTIVE_SCRAPE_MAX_MINUTES` defaults to 90. M08 persists one active-time budget per parent scheduling group, separate from the 600-second round-robin quantum. It counts confirmed Maps discovery/detail and M07 leased website/page activity. Queue, preparation, pause, quota wait, dependency wait and backend delivery time do not consume the budget. A scheduler restart begins a new confirmed interval, so downtime is not charged. A gap larger than two lease heartbeats or three poll intervals is conservatively excluded. The `/copilots/:id/progress` response includes the persisted budget and remaining milliseconds. Exhaustion cooperatively stops children with `time_budget_exhausted`; natural pipeline exhaustion uses `coverage_exhausted`.
+
+M09 runs completion cleanup only after backend completion is acknowledged, all children are completed, worker leases are released and deliveries and retries are resolved. It deletes M07 page tasks, website tasks and job checkpoints in configurable batches; final emails, observations, associations, M07 job summaries and delivery records remain. Expired crawl cache entries are deleted only when associated with that completed parent and not referenced by another unfinished job. M07 separately removes redundant raw HTML from parsed shared cache entries; the parsed extraction remains usable. `EMAIL_COPILOT_CLEANUP_DRY_RUN=true` reports candidates without deleting them. `EMAIL_COPILOT_CLEANUP_INTERVAL_MS`, `EMAIL_COPILOT_CLEANUP_BATCH_SIZE`, `EMAIL_COPILOT_CLEANUP_BATCHES_PER_RUN`, `EXTRACTOR_CACHE_COMPACT_INTERVAL_MS` and `EXTRACTOR_CACHE_COMPACT_BATCH_SIZE` control bounded maintenance. PostgreSQL may reuse dead space after ordinary vacuum; logical deletion does not guarantee immediate filesystem shrinkage.
+
+Production deployment is manual. The workflow never resets operational tables, purges queues or launches the mock E2E. See [Oracle deployment](docs/oracle-deployment.md) for backup and rollback steps. Run the E2E script only in an isolated test environment; its success requires legitimate completion reasons, no active leases, and resolved deliveries.
+
 ## Configuration and startup
 
 Requirements: Node.js 22+, Docker Compose, and a GeoNames account username with API access.
@@ -20,6 +28,8 @@ GEONAMES_BASE_URL=https://secure.geonames.org
 GEONAMES_USERNAME=
 GEONAMES_PAGE_SIZE=1000
 GEONAMES_MAX_START_ROW=5000
+GEONAMES_HOURLY_CREDIT_LIMIT=1000
+GEONAMES_DAILY_CREDIT_LIMIT=10000
 GEONAMES_DOH_ENABLED=true
 GEONAMES_CONVENTIONAL_DNS_FALLBACK=false
 ```
@@ -35,7 +45,7 @@ To run the Node service outside Docker while using Compose PostgreSQL:
 ```sh
 npm ci
 export DATABASE_URL=postgres://geographic:geographic@localhost:5433/geographic_discovery
-export GEONAMES_USERNAME=filalinabil
+export GEONAMES_USERNAME=your_geonames_username
 npm run migrate
 npm start
 ```
@@ -58,18 +68,19 @@ Resolves a city with GeoNames exact-name search, optionally scoped by any countr
 { "city": "Amsterdam", "country": "Netherlands" }
 ```
 
-`country` is optional. Without it, globally matching cities are returned as candidates and multiple results are reported with `status: "ambiguous"`; no candidate is silently selected. City requests accept only `city` and optional `country`. Coordinates and radius are not inputs.
+`country` is optional. Distinct populated places with the same name remain `ambiguous`. If one populated place has only matching `PPLX` sections in the same administrative hierarchy and its GeoNames bounding box contains them, the city is resolved; uncertain matches remain `ambiguous`. City requests accept only `city` and optional `country`. Coordinates and radius are not inputs.
 
 A resolved result includes the GeoNames city record, coordinate values, `boundaryStatus`, and direct GeoNames `PPLX` child records in `neighborhoods`. When GeoNames supplies a `bbox`, it is identified as a `bounding_box` from `getJSON`, including its `accuracyLevel`; it is not a polygon or a claim of a municipal legal boundary. Missing bounds remain unavailable. Neighborhoods are the provider's returned child records only and are not represented as exhaustive neighborhood coverage.
 
 The result reports `candidateCount`, unique and duplicate candidate counts, foreign/invalid record counts, `candidatesComplete`, neighborhood completeness, warnings, and cache/provider-request metadata. If the provider pagination ceiling prevents retrieving every ambiguous candidate, `status` is `incomplete` and `candidatesComplete` is false; add a country to refine the lookup. `not_found` returns HTTP 404. PostgreSQL advisory locks serialize same-query discovery across service instances, and cached responses make no GeoNames requests.
 
-City records, direct neighborhood records, and query results are stored independently of country-wide jobs and business categories. Country discovery behavior and its `/discover` route are unchanged.
+When quota is exhausted, the route returns HTTP 503 with a durable `jobId`, `status: "waiting_quota"`, and `quotaWait.retryAt`; poll `GET /discover/city/:jobId/status`. Candidate and child pages resume from their last committed cursor, and only the completed result is written to the city cache. City records, direct neighborhood records, and query results are stored independently of country-wide jobs and business categories.
 
 ### `GET /discover/:jobId/status`
 
 Returns job status and phase, provider-reported country total, raw and unique valid records, duplicate/foreign/invalid counts, administrative/spatial partition progress, API request count, elapsed milliseconds, and the reconciliation report. Completion statuses:
 
+- `waiting_quota`: resumable discovery paused until `quotaWait.retryAt`; this is not success or a terminal failure.
 - `complete`: no known coverage anomalies.
 - `complete_with_anomalies`: retrieval completed, but counts/records have reported anomalies.
 - `partial`: unresolved partitions or an interrupted/failed job with usable staged records.
@@ -100,7 +111,11 @@ Pages through retained invalid/foreign records, administrative/spatial reconcili
 
 Provider page requests respect `GEONAMES_PAGE_SIZE` and `GEONAMES_MAX_START_ROW`. Network/5xx failures use bounded exponential backoff with jitter; quota and permanent provider errors are not retried indefinitely. Each downloaded page and its checkpoint are committed transactionally. Interrupted jobs resume from their persisted `next_start_row`; multiple service instances coordinate jobs with PostgreSQL advisory locks.
 
-The schema is managed by `db/migrations/001_initial.sql`, `002_partitioned_discovery.sql`, and `003_city_discovery.sql`. `countries`, `administrative_regions`, `populated_places`, `discovery_jobs`, `discovery_partitions`, `discovery_anomalies`, `city_records`, `city_neighborhoods`, and `city_search_cache` contain geography and discovery diagnostics, not business niches or users.
+Local budget denials and provider codes 18/19/20 persist quota waits without consuming ordinary failure retries. Account cooldown fallbacks are 60 minutes for hourly, 24 hours for daily, and seven days for weekly exhaustion. A valid HTTP `Retry-After` timestamp can extend, but never shorten, the corresponding fallback; an existing later account cooldown is retained. These are conservative local recovery policies, not provider reset guarantees. The credit ledger is unchanged when a cooldown is recorded.
+
+Country metadata, administrative pages, populated-place partition pages, and city candidate/child pages commit with their resume checkpoints. Quota waits release worker locks; eligible jobs are resumed by the service timer and on service startup. A quota-waiting refresh does not replace the previously published country dataset.
+
+The schema is managed by `db/migrations/001_initial.sql` through `005_geonames_quota_recovery.sql`. `countries`, `administrative_regions`, `populated_places`, `discovery_jobs`, `discovery_partitions`, `discovery_anomalies`, `city_records`, `city_neighborhoods`, `city_search_cache`, and the quota recovery tables contain geography, checkpoints, and quota diagnostics, not business niches or users.
 
 ## Tests
 

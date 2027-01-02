@@ -208,6 +208,24 @@ function createMemoryRepository() {
           if (Number.isInteger(patch.externalQuota.quotaRemaining)) current.quotaRemaining = patch.externalQuota.quotaRemaining;
           current.updatedAt = now;
         }
+        if (patch.externalQuota.quotaExhausted) {
+          for (const other of state.batches.values()) {
+            if (other.externalId !== batch.externalId ||
+                !['pending', 'retry'].includes(other.status) || other.error?.ambiguous) continue;
+            other.status = 'partial';
+            other.error = { reason: 'quota_exhausted_before_delivery', category: 'quota' };
+            other.nextAttemptAt = null;
+            other.updatedAt = now;
+          }
+          for (const candidate of state.candidates.values()) {
+            if (candidate.externalId !== batch.externalId ||
+                !['pending', 'batched'].includes(candidate.status)) continue;
+            const other = candidate.batchId ? state.batches.get(candidate.batchId) : null;
+            if (!other || other.error?.reason === 'quota_exhausted_before_delivery') {
+              candidate.status = 'held_partial';
+            }
+          }
+        }
       }
       if (patch.candidateStatus) {
         for (const candidate of state.candidates.values()) {
@@ -222,6 +240,10 @@ function createMemoryRepository() {
       const batches = [...state.batches.values()]
         .filter((item) => item.externalId === externalId && item.status !== 'acknowledged').length;
       return { candidates, batches };
+    },
+    async countAmbiguousQuotaBatches(externalId) {
+      return [...state.batches.values()].filter((item) => item.externalId === externalId &&
+        item.status === 'retry' && item.error?.ambiguous).length;
     },
     async listBatches(externalId) {
       return [...state.batches.values()].filter((item) => item.externalId === externalId).map(copy);

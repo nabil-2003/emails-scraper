@@ -1,6 +1,13 @@
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   postgres:
     restart: unless-stopped
+    logging: *default-logging
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: geographic_discovery
@@ -18,6 +25,7 @@ services:
 
   geographic-discovery:
     restart: unless-stopped
+    logging: *default-logging
     build: .
     environment:
       PORT: 3001
@@ -31,6 +39,9 @@ services:
       GEONAMES_RATE_INTERVAL_MS: ${GEONAMES_RATE_INTERVAL_MS:-250}
       GEONAMES_RETRY_ATTEMPTS: ${GEONAMES_RETRY_ATTEMPTS:-3}
       GEONAMES_RETRY_BASE_MS: ${GEONAMES_RETRY_BASE_MS:-400}
+      GEONAMES_HOURLY_CREDIT_LIMIT: ${GEONAMES_HOURLY_CREDIT_LIMIT:-1000}
+      GEONAMES_DAILY_CREDIT_LIMIT: ${GEONAMES_DAILY_CREDIT_LIMIT:-10000}
+      GEONAMES_QUOTA_CLEANUP_BATCH_SIZE: ${GEONAMES_QUOTA_CLEANUP_BATCH_SIZE:-1000}
       GEONAMES_DOH_ENABLED: ${GEONAMES_DOH_ENABLED:-true}
       GEONAMES_DOH_URL: ${GEONAMES_DOH_URL:-https://cloudflare-dns.com/dns-query}
       GEONAMES_DOH_SECONDARY_URL: ${GEONAMES_DOH_SECONDARY_URL:-https://dns.google/dns-query}
@@ -48,6 +59,7 @@ services:
 
   search-planner:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: search-planner/Dockerfile
@@ -71,6 +83,7 @@ services:
 
   maps-worker:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: maps-worker/Dockerfile
@@ -116,6 +129,7 @@ services:
 
   coverage-engine:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: coverage-engine/Dockerfile
@@ -144,6 +158,7 @@ services:
 
   deduplication:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: deduplication/Dockerfile
@@ -173,6 +188,7 @@ services:
 
   email-extractor:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: email-extractor/Dockerfile
@@ -201,6 +217,8 @@ services:
       EXTRACTOR_MAX_REDIRECTS: ${EXTRACTOR_MAX_REDIRECTS:-5}
       EXTRACTOR_MAX_RESPONSE_BYTES: ${EXTRACTOR_MAX_RESPONSE_BYTES:-2097152}
       EXTRACTOR_MAX_HTML_CACHE_BYTES: ${EXTRACTOR_MAX_HTML_CACHE_BYTES:-524288}
+      EXTRACTOR_CACHE_COMPACT_INTERVAL_MS: ${EXTRACTOR_CACHE_COMPACT_INTERVAL_MS:-30000}
+      EXTRACTOR_CACHE_COMPACT_BATCH_SIZE: ${EXTRACTOR_CACHE_COMPACT_BATCH_SIZE:-50}
       EXTRACTOR_MAX_TEXT_EXCERPT_CHARS: ${EXTRACTOR_MAX_TEXT_EXCERPT_CHARS:-2000}
       EXTRACTOR_MAX_ATTEMPTS: ${EXTRACTOR_MAX_ATTEMPTS:-3}
       EXTRACTOR_RETRY_BASE_MS: ${EXTRACTOR_RETRY_BASE_MS:-1000}
@@ -238,6 +256,7 @@ services:
 
   rabbitmq:
     restart: unless-stopped
+    logging: *default-logging
     image: rabbitmq:4-management-alpine
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-copilot}
@@ -255,6 +274,7 @@ services:
 
   copilot-scheduler:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: copilot-scheduler/Dockerfile
@@ -268,6 +288,7 @@ services:
       COPILOT_SCHEDULER_RABBITMQ_PREFETCH: ${COPILOT_SCHEDULER_RABBITMQ_PREFETCH:-5}
       COPILOT_SCHEDULER_RABBITMQ_RECONNECT_MS: ${COPILOT_SCHEDULER_RABBITMQ_RECONNECT_MS:-2000}
       COPILOT_SCHEDULER_QUANTUM_SECONDS: ${COPILOT_SCHEDULER_QUANTUM_SECONDS:-600}
+      COPILOT_ACTIVE_SCRAPE_MAX_MINUTES: ${COPILOT_ACTIVE_SCRAPE_MAX_MINUTES:-90}
       COPILOT_SCHEDULER_LEASE_SECONDS: ${COPILOT_SCHEDULER_LEASE_SECONDS:-30}
       COPILOT_SCHEDULER_LEASE_RENEW_INTERVAL_MS: ${COPILOT_SCHEDULER_LEASE_RENEW_INTERVAL_MS:-10000}
       COPILOT_SCHEDULER_POLL_INTERVAL_MS: ${COPILOT_SCHEDULER_POLL_INTERVAL_MS:-2000}
@@ -316,6 +337,7 @@ services:
 
   email-copilot:
     restart: unless-stopped
+    logging: *default-logging
     build:
       context: .
       dockerfile: email-copilot/Dockerfile
@@ -333,6 +355,10 @@ services:
       EMAIL_COPILOT_LEAD_PAGES_PER_TICK: ${EMAIL_COPILOT_LEAD_PAGES_PER_TICK:-20}
       EMAIL_COPILOT_RETRY_BASE_MS: ${EMAIL_COPILOT_RETRY_BASE_MS:-5000}
       EMAIL_COPILOT_RETRY_MAX_DELAY_MS: ${EMAIL_COPILOT_RETRY_MAX_DELAY_MS:-300000}
+      EMAIL_COPILOT_CLEANUP_INTERVAL_MS: ${EMAIL_COPILOT_CLEANUP_INTERVAL_MS:-300000}
+      EMAIL_COPILOT_CLEANUP_BATCH_SIZE: ${EMAIL_COPILOT_CLEANUP_BATCH_SIZE:-500}
+      EMAIL_COPILOT_CLEANUP_BATCHES_PER_RUN: ${EMAIL_COPILOT_CLEANUP_BATCHES_PER_RUN:-10}
+      EMAIL_COPILOT_CLEANUP_DRY_RUN: ${EMAIL_COPILOT_CLEANUP_DRY_RUN:-false}
       EMAIL_COPILOT_DATABASE_POOL_SIZE: ${EMAIL_COPILOT_DATABASE_POOL_SIZE:-10}
       DATABASE_URL: postgres://geographic:${POSTGRES_PASSWORD:-geographic}@postgres:5432/geographic_discovery
       COPILOT_SCHEDULER_URL: http://copilot-scheduler:3008

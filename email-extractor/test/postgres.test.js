@@ -974,7 +974,12 @@ test('M07 service integration against PostgreSQL and deterministic HTTP fixtures
           `SELECT status FROM email_extractor.jobs WHERE job_id = ANY($1::uuid[])`, [older]
         );
         assert.equal(oldStatuses.rows.length, 20);
-        assert.ok(oldStatuses.rows.every(row => row.status === 'running'));
+        assert.ok(oldStatuses.rows.every(row => ['queued', 'running'].includes(row.status)));
+        const deferred = await pool.query(
+          `SELECT COUNT(*)::int AS count FROM email_extractor.website_tasks
+           WHERE job_id = ANY($1::uuid[]) AND status = 'deferred' AND next_attempt_at > NOW()`, [older]
+        );
+        assert.equal(deferred.rows[0].count, 20, 'older deferred work must retain its retry deadline');
         const newTasks = await pool.query(
           `SELECT status, lease_owner, checkpoint FROM email_extractor.website_tasks WHERE job_id = $1`,
           [newer.job_id]
@@ -1016,7 +1021,8 @@ test('M07 service integration against PostgreSQL and deterministic HTTP fixtures
         [job.job_id]
       );
       const started = await restarted.service.start();
-      assert.ok(started.recoveredJobs.includes(job.job_id));
+      assert.ok(started.recoveredJobs.length <= restarted.service.maxConcurrentJobs,
+        'startup recovery must materialize only the bounded initial job window');
       const finished = await waitForJobDone(restarted.repository, job.job_id);
       assert.equal(finished.status, 'completed', JSON.stringify(finished.error));
       const crashEmails = await restarted.repository.listWebsiteEmails(crashWebsiteId, { limit: 10 });

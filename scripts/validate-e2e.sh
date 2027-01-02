@@ -282,6 +282,7 @@ async function report() {
         city: row.city || '*',
         niche: row.keyword,
         status: detail.status,
+        completionReason: detail.completionReason,
         leads: result.rows[0].leads,
         unique: result.rows[0].unique_emails
       });
@@ -334,8 +335,33 @@ async function report() {
     `${logDir}/latest-report.json`,
     JSON.stringify({ report, deliveries }, null, 2)
   );
-
-  return deliveries.every(row => row.completed);
+  const legitimateReasons = new Set([
+    'quota_reached', 'coverage_exhausted', 'time_budget_exhausted'
+  ]);
+  const childrenComplete = report.length === 10 && report.every(row =>
+    row.status === 'completed' && legitimateReasons.has(row.completionReason));
+  const unresolved = await db.query(`
+    SELECT
+      (SELECT COUNT(*)::int FROM copilot_scheduler.scheduling_leases l
+       JOIN email_copilot.child_copilots c ON c.m08_copilot_id = l.copilot_id
+       WHERE c.external_id IN ('101','102','103','104','105')
+         AND l.state IN ('active', 'releasing')) AS leases,
+      (SELECT COUNT(*)::int FROM email_copilot.delivery_batches
+       WHERE external_id IN ('101','102','103','104','105')
+         AND (status IN ('pending', 'retry', 'failed')
+           OR (status = 'partial' AND COALESCE(error->>'reason', '') NOT IN
+             ('quota_exhausted', 'quota_exhausted_before_delivery')))) AS batches,
+      (SELECT COUNT(*)::int FROM email_copilot.delivery_candidates c
+       JOIN email_copilot.external_copilots p ON p.external_id = c.external_id
+       WHERE c.external_id IN ('101','102','103','104','105')
+         AND (c.status IN ('pending', 'batched', 'failed')
+           OR (c.status = 'held_partial' AND p.quota_exhausted_at IS NULL))) AS candidates
+  `);
+  const pending = unresolved.rows[0];
+  console.log('=== COMPLETION SAFETY ===');
+  console.log({ childrenComplete, ...pending });
+  return deliveries.every(row => row.completed) && childrenComplete &&
+    pending.leases === 0 && pending.batches === 0 && pending.candidates === 0;
 }
 
 async function cleanup() {

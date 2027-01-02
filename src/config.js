@@ -74,6 +74,27 @@ function loadConfig(env = process.env) {
       1,
       60000
     ),
+    geonamesHourlyCreditLimit: integerFromEnv(
+      env.GEONAMES_HOURLY_CREDIT_LIMIT,
+      1000,
+      'GEONAMES_HOURLY_CREDIT_LIMIT',
+      1,
+      1000000
+    ),
+    geonamesDailyCreditLimit: integerFromEnv(
+      env.GEONAMES_DAILY_CREDIT_LIMIT,
+      10000,
+      'GEONAMES_DAILY_CREDIT_LIMIT',
+      1,
+      10000000
+    ),
+    geonamesQuotaCleanupBatchSize: integerFromEnv(
+      env.GEONAMES_QUOTA_CLEANUP_BATCH_SIZE,
+      1000,
+      'GEONAMES_QUOTA_CLEANUP_BATCH_SIZE',
+      1,
+      10000
+    ),
     dohEnabled: booleanFromEnv(env.GEONAMES_DOH_ENABLED, true, 'GEONAMES_DOH_ENABLED'),
     dohUrl: readDohUrl(env, 'GEONAMES_DOH_URL', 'https://cloudflare-dns.com/dns-query'),
     dohSecondaryUrl: readDohUrl(env, 'GEONAMES_DOH_SECONDARY_URL', 'https://dns.google/dns-query'),

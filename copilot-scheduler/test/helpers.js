@@ -388,7 +388,10 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       const copilot = state.copilots.get(copilotId);
       if (!copilot) return null;
       if (copilot.userPaused || copilot.cancelRequested ||
-          !['queued', 'paused', 'waiting_for_resources', 'retrying', 'draining'].includes(copilot.status) ||
+          !['queued', 'paused', 'waiting_for_resources', 'waiting_for_dependencies',
+            'retrying', 'draining'].includes(copilot.status) ||
+          (copilot.status === 'waiting_for_dependencies' &&
+           (!copilot.retryAfter || new Date(copilot.retryAfter).getTime() > at.getTime())) ||
           (copilot.status === 'retrying' && copilot.retryAfter &&
            new Date(copilot.retryAfter).getTime() > at.getTime())) return null;
       if (enumerate(state.leases.values()).some((lease) => lease.copilotId === copilotId && ['active', 'releasing'].includes(lease.state))) return null;
@@ -559,7 +562,11 @@ function createMemoryRepository({ clock = createFixedClock('2026-01-01T00:00:00.
       const terminal = ['completed', 'failed', 'cancelled'].includes(copilotStatus);
       Object.assign(copilot, clone(patch), {
         status: copilotStatus,
-        pauseReason: terminal ? null : (reason || patch.pauseReason || copilot.pauseReason),
+        pauseReason: terminal ? null : (
+          patch.pauseReason === undefined
+            ? (reason || copilot.pauseReason)
+            : patch.pauseReason
+        ),
         cumulativeDiscoveryMs: Number(copilot.cumulativeDiscoveryMs || 0) + activeDeltaMs,
         updatedAt: at
       });
@@ -1103,6 +1110,10 @@ function createFakeClients() {
         record('geographic.discoverCity', [body]);
         return clone(state.cityResult);
       },
+      getCityStatus: async (jobId) => {
+        record('geographic.getCityStatus', [jobId]);
+        return { jobId, ...clone(state.cityResult) };
+      },
       getAnomalies: async () => ({ total: 0, items: [] })
     },
     planner: {
@@ -1308,6 +1319,41 @@ function createTestService(options = {}) {
   return { service, repository, clock, clients: fake.clients, clientState: fake.state, calls: fake.calls, ids: fake.ids, messaging };
 }
 
+async function cleanupPostgresTestFixtures({ repository, copilotIds, ownerIds, now = new Date() }) {
+  const errors = [];
+  for (const copilotId of new Set(copilotIds)) {
+    try {
+      const lease = await repository.getActiveLeaseForCopilot(copilotId);
+      if (lease) {
+        await repository.finalizeLease({
+          leaseId: lease.leaseId,
+          state: 'released',
+          copilotStatus: 'cancelled',
+          reason: 'postgres_test_cleanup',
+          now
+        });
+      }
+      await repository.deleteCopilot(copilotId);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  for (const ownerId of new Set(ownerIds)) {
+    try {
+      await repository.pool.query(
+        `DELETE FROM copilot_scheduler.scheduler_leader
+         WHERE name = $1 AND owner_id = $2`,
+        ['copilot-scheduler', ownerId]
+      );
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) {
+    throw new AggregateError(errors, 'Failed to clean up PostgreSQL test fixtures');
+  }
+}
+
 function createFakeAmqp() {
   const exchanges = [];
   const queues = [];
@@ -1371,6 +1417,7 @@ module.exports = {
   createFakeClients,
   createFakeMessaging,
   createTestService,
+  cleanupPostgresTestFixtures,
   createFakeAmqp,
   createMessaging,
   clone

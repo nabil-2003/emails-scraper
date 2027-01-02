@@ -1,7 +1,12 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { normalizeCountry } = require('./country');
-const { GeoNamesError } = require('./geonames');
+const {
+  GeoNamesError,
+  GeoNamesQuotaWaitError
+} = require('./geonames');
+const { accountKeyFor } = require('./geonames-quota');
 
 function cityKey(value) {
   return value
@@ -89,6 +94,32 @@ function normalizeBoundary(raw) {
   };
 }
 
+function principalCityCandidate(candidates) {
+  if (candidates.length < 2) return null;
+  const principal = candidates.filter((item) =>
+    /^(PPL|PPLC|PPLCD|PPLA[2-5]?|PPLG)$/.test(item.featureCode));
+  if (principal.length !== 1 || principal[0].population === null || principal[0].population <= 0) {
+    return null;
+  }
+  const city = principal[0];
+  const sections = candidates.filter((item) => item.geonameId !== city.geonameId);
+  if (!sections.length || sections.some((item) => item.featureCode !== 'PPLX' ||
+      item.countryCode !== city.countryCode || !city.adminCode1 ||
+      item.adminCode1 !== city.adminCode1 ||
+      (city.adminCode2 && item.adminCode2 && item.adminCode2 !== city.adminCode2) ||
+      (item.population !== null && item.population > city.population))) return null;
+  return city;
+}
+
+function sectionsInsideBoundary(city, candidates, boundary) {
+  if (!boundary) return false;
+  return candidates.filter((item) => item.geonameId !== city.geonameId).every((item) =>
+    item.latitude >= boundary.south && item.latitude <= boundary.north &&
+    (boundary.west <= boundary.east
+      ? item.longitude >= boundary.west && item.longitude <= boundary.east
+      : item.longitude >= boundary.west || item.longitude <= boundary.east));
+}
+
 function providerCapacity(config) {
   const lastStart = Math.floor(config.geonamesMaxStartRow / config.geonamesPageSize) *
     config.geonamesPageSize;
@@ -96,6 +127,8 @@ function providerCapacity(config) {
 }
 
 function createCityDiscovery({ repository, geonames, config }) {
+  const inFlight = new Map();
+
   async function discover({ city, country }) {
     if (typeof city !== 'string' || city.trim() === '') {
       throw new TypeError('city must be a non-empty city name');
@@ -109,51 +142,128 @@ function createCityDiscovery({ repository, geonames, config }) {
 
     const cached = await repository.getCitySearch(countryKey, normalizedCity);
     if (cached) return cacheResponse(cached);
+    const created = await repository.createOrGetCityJob({
+      id: randomUUID(),
+      countryKey,
+      cityKey: normalizedCity,
+      countryCode,
+      cityQuery
+    });
+    if (created.cached) return cacheResponse(created.cached);
+    const active = inFlight.get(lockKey);
+    if (active) {
+      await active;
+      const cachedAfterWait = await repository.getCitySearch(countryKey, normalizedCity);
+      if (cachedAfterWait) return cacheResponse(cachedAfterWait);
+      return cityJobResponse(await repository.getCityJob(created.job.id));
+    }
 
-    const claim = await repository.claimCitySearch(lockKey);
+    const task = runJob(created.job, lockKey);
+    inFlight.set(lockKey, task);
     try {
-      const afterLock = await repository.getCitySearch(
-        countryKey,
-        normalizedCity,
-        claim.client
-      );
-      if (afterLock) return cacheResponse(afterLock);
+      return await task;
+    } finally {
+      if (inFlight.get(lockKey) === task) inFlight.delete(lockKey);
+    }
+  }
 
-      let providerRequestCount = 0;
-      const onRequest = () => { providerRequestCount += 1; };
-      const searchResult = await searchAll(cityQuery, countryCode, onRequest);
-      const candidateResult = normalizeCandidates(searchResult.places, countryCode);
-      const candidates = [...candidateResult.records.values()];
-      let status;
-      let resolvedCity = null;
-      let neighborhoods = [];
-      let boundaryStatus = { available: false, type: 'unavailable' };
-      let neighborhoodStatus = {
-        available: false,
-        complete: true,
-        reportedChildren: 0,
-        count: 0
-      };
-      let neighborhoodDuplicates = 0;
-      let invalidNeighborhoods = 0;
-      let foreignNeighborhoods = 0;
-      let candidateCompleteness = searchResult.complete;
-      const warnings = [];
+  async function runJob(job, lockKey = `${job.country_key}:${job.city_key}`) {
+    const claim = await repository.claimCityJob(job.id, lockKey);
+    if (!claim) return cityJobResponse(await repository.getCityJob(job.id));
+    try {
+      return await processClaimedJob(claim.job, claim.client);
+    } catch (error) {
+      if (isQuotaError(error)) {
+        await repository.waitCityJobForQuota(
+          job.id,
+          quotaWaitFor(error, config.geonamesUsername)
+        );
+        return cityJobResponse(await repository.getCityJob(job.id));
+      }
+      await repository.failCityJob(job.id, error);
+      throw error;
+    } finally {
+      await claim.release();
+    }
+  }
 
-      if (searchResult.total === 0) {
-        status = 'not_found';
-      } else if (!candidateCompleteness) {
-        status = 'incomplete';
-        warnings.push('GeoNames candidate pagination limit reached; refine the search with a country.');
-      } else if (candidates.length > 1) {
-        status = 'ambiguous';
-      } else if (candidates.length === 0) {
-        status = 'incomplete';
-        warnings.push('GeoNames reported candidates, but none passed record validation.');
+  async function processClaimedJob(job, client) {
+    let current = await repository.getCityJob(job.id);
+    const onRequest = () => repository.incrementCityApiRequest(job.id);
+    const searchResult = await collectSearchPages(
+      job.id,
+      'candidates',
+      {
+        name_equals: job.city_query,
+        featureClass: 'P',
+        country: job.country_code
+      },
+      onRequest,
+      (filters, startRow, maxRows, options) =>
+        geonames.search(filters, startRow, maxRows, options)
+    );
+    const countryCode = job.country_code;
+    const cityQuery = job.city_query;
+    const candidateResult = normalizeCandidates(searchResult.places, countryCode);
+    const candidates = [...candidateResult.records.values()];
+    let status;
+    let resolvedCity = null;
+    let neighborhoods = [];
+    let boundaryStatus = { available: false, type: 'unavailable' };
+    let neighborhoodStatus = {
+      available: false,
+      complete: true,
+      reportedChildren: 0,
+      count: 0
+    };
+    let neighborhoodDuplicates = 0;
+    let invalidNeighborhoods = 0;
+    let foreignNeighborhoods = 0;
+    const candidateCompleteness = searchResult.complete;
+    const warnings = [];
+    let selectedCandidate = candidates.length === 1 ? candidates[0] : null;
+    let selectedDetails = null;
+    if (candidateCompleteness && candidates.length > 1) {
+      const savedId = Number(current.resolved_city?.geonameId);
+      const saved = current.phase === 'children'
+        ? candidates.find((item) => item.geonameId === savedId)
+        : null;
+      if (saved) {
+        selectedCandidate = saved;
       } else {
-        status = 'resolved';
-        const candidate = candidates[0];
-        const details = await geonames.getGeoname(candidate.geonameId, { onRequest });
+        const principal = principalCityCandidate(candidates);
+        if (principal) {
+          const details = await geonames.getGeoname(principal.geonameId, { onRequest });
+          const normalized = normalizeCityRecord(details, countryCode);
+          const boundary = normalizeBoundary(details.bbox);
+          if (!normalized.foreign && !normalized.errors &&
+              normalized.record.geonameId === principal.geonameId &&
+              sectionsInsideBoundary(principal, candidates, boundary)) {
+            selectedCandidate = principal;
+            selectedDetails = details;
+          }
+        }
+      }
+    }
+
+    if (searchResult.total === 0) {
+      status = 'not_found';
+    } else if (!candidateCompleteness) {
+      status = 'incomplete';
+      warnings.push('GeoNames candidate pagination limit reached; refine the search with a country.');
+    } else if (candidates.length > 1 && !selectedCandidate) {
+      status = 'ambiguous';
+      warnings.push('Multiple geographic identities remain plausible; a city was not selected automatically.');
+    } else if (candidates.length === 0) {
+      status = 'incomplete';
+      warnings.push('GeoNames reported candidates, but none passed record validation.');
+    } else {
+      status = 'resolved';
+      const candidate = selectedCandidate;
+      if (current.phase === 'children' && current.resolved_city) {
+        resolvedCity = current.resolved_city;
+      } else {
+        const details = selectedDetails || await geonames.getGeoname(candidate.geonameId, { onRequest });
         const normalizedDetails = normalizeCityRecord(details, countryCode);
         if (normalizedDetails.foreign || normalizedDetails.errors ||
             normalizedDetails.record.geonameId !== candidate.geonameId) {
@@ -166,168 +276,142 @@ function createCityDiscovery({ repository, geonames, config }) {
           ...normalizedDetails.record,
           boundary: normalizeBoundary(details.bbox)
         };
-        boundaryStatus = resolvedCity.boundary
-          ? {
-            available: true,
-            type: 'bounding_box',
-            source: 'GeoNames getJSON',
-            accuracyLevel: resolvedCity.boundary.accuracyLevel
-          }
-          : { available: false, type: 'unavailable' };
-
-        const childResult = await searchAllChildren(
-          resolvedCity.geonameId,
-          resolvedCity.countryCode,
-          onRequest
-        );
-        neighborhoods = childResult.records;
-        neighborhoodDuplicates = childResult.duplicates;
-        invalidNeighborhoods = childResult.invalid;
-        foreignNeighborhoods = childResult.foreign;
-        neighborhoodStatus = {
-          available: neighborhoods.length > 0,
-          complete: childResult.complete,
-          reportedChildren: childResult.total,
-          count: neighborhoods.length
-        };
-        if (!childResult.complete) {
-          warnings.push('GeoNames child pagination limit reached; neighborhood results are incomplete.');
-        }
-        if (childResult.invalid || childResult.foreign) {
-          warnings.push('Some GeoNames child records were invalid or from another country.');
-        }
+        await repository.setCityPhase(job.id, 'children', resolvedCity);
       }
-
-      const result = {
-        city: cityQuery,
-        countryCode,
-        status,
-        candidateCount: searchResult.total,
-        candidates: candidates.map(stripRecord),
-        candidatesComplete: candidateCompleteness,
-        uniqueCandidateCount: candidates.length,
-        duplicateCandidateCount: candidateResult.duplicates,
-        invalidCandidateCount: candidateResult.invalid,
-        foreignCandidateCount: candidateResult.foreign,
-        resolvedCity: resolvedCity ? stripRecord(resolvedCity) : null,
-        boundaryStatus,
-        neighborhoods: neighborhoods.map(stripRecord),
-        neighborhoodStatus,
-        duplicateNeighborhoodCount: neighborhoodDuplicates,
-        invalidNeighborhoodCount: invalidNeighborhoods,
-        foreignNeighborhoodCount: foreignNeighborhoods,
-        warnings
-      };
-      await repository.saveCitySearch({
-        countryKey,
-        cityKey: normalizedCity,
-        countryCode,
-        cityQuery,
-        result,
-        cityRecord: resolvedCity,
-        neighborhoodRecords: neighborhoods,
-        providerRequestCount
-      }, claim.client);
-      return {
-        ...result,
-        cache: {
-          hit: false,
-          providerRequestCount
+      boundaryStatus = resolvedCity.boundary
+        ? {
+          available: true,
+          type: 'bounding_box',
+          source: 'GeoNames getJSON',
+          accuracyLevel: resolvedCity.boundary.accuracyLevel
         }
+        : { available: false, type: 'unavailable' };
+
+      const childResult = await searchAllChildren(
+        job.id,
+        resolvedCity.geonameId,
+        resolvedCity.countryCode,
+        onRequest
+      );
+      neighborhoods = childResult.records;
+      neighborhoodDuplicates = childResult.duplicates;
+      invalidNeighborhoods = childResult.invalid;
+      foreignNeighborhoods = childResult.foreign;
+      neighborhoodStatus = {
+        available: neighborhoods.length > 0,
+        complete: childResult.complete,
+        reportedChildren: childResult.total,
+        count: neighborhoods.length
       };
-    } finally {
-      await claim.release();
+      if (!childResult.complete) {
+        warnings.push('GeoNames child pagination limit reached; neighborhood results are incomplete.');
+      }
+      if (childResult.invalid || childResult.foreign) {
+        warnings.push('Some GeoNames child records were invalid or from another country.');
+      }
     }
+
+    const result = {
+      city: cityQuery,
+      countryCode,
+      status,
+      candidateCount: searchResult.total,
+      candidates: candidates.map(stripRecord),
+      candidatesComplete: candidateCompleteness,
+      uniqueCandidateCount: candidates.length,
+      duplicateCandidateCount: candidateResult.duplicates,
+      invalidCandidateCount: candidateResult.invalid,
+      foreignCandidateCount: candidateResult.foreign,
+      resolvedCity: resolvedCity ? stripRecord(resolvedCity) : null,
+      boundaryStatus,
+      neighborhoods: neighborhoods.map(stripRecord),
+      neighborhoodStatus,
+      duplicateNeighborhoodCount: neighborhoodDuplicates,
+      invalidNeighborhoodCount: invalidNeighborhoods,
+      foreignNeighborhoodCount: foreignNeighborhoods,
+      warnings
+    };
+    current = await repository.getCityJob(job.id);
+    await repository.saveCitySearch({
+      countryKey: job.country_key,
+      cityKey: job.city_key,
+      countryCode,
+      cityQuery,
+      result,
+      cityRecord: resolvedCity,
+      neighborhoodRecords: neighborhoods,
+      providerRequestCount: Number(current.provider_request_count),
+      cityJobId: job.id
+    }, client);
+    return {
+      ...result,
+      cache: {
+        hit: false,
+        providerRequestCount: Number(current.provider_request_count)
+      }
+    };
   }
 
-  async function searchAll(cityQuery, countryCode, onRequest) {
-    const filters = {
-      name_equals: cityQuery,
-      featureClass: 'P',
-      country: countryCode
-    };
+  async function collectSearchPages(jobId, phase, filters, onRequest, fetchPage) {
     const capacity = providerCapacity(config);
-    const first = await geonames.search(
-      filters,
-      0,
-      config.geonamesPageSize,
-      { onRequest }
-    );
-    const total = first.totalResultsCount;
-    const limit = Math.min(total, capacity);
-    const places = [...first.places];
-    if (places.length > limit) {
-      throw new GeoNamesError('GeoNames returned more candidates than its reported total');
-    }
-    for (let startRow = config.geonamesPageSize; startRow < limit;
-      startRow += config.geonamesPageSize) {
-      const page = await geonames.search(
+    const fresh = await repository.getCityJob(jobId);
+    const totalField = phase === 'candidates' ? 'candidate_total' : 'child_total';
+    const nextField = phase === 'candidates' ? 'candidate_next_start' : 'child_next_start';
+    const completeField = phase === 'candidates' ? 'candidate_complete' : 'child_complete';
+    let total = fresh[totalField] === null ? null : Number(fresh[totalField]);
+    let startRow = Number(fresh[nextField]);
+    let complete = fresh[completeField];
+    while (!complete) {
+      const page = await fetchPage(
         filters,
         startRow,
-        Math.min(config.geonamesPageSize, limit - startRow),
+        config.geonamesPageSize,
         { onRequest }
       );
+      if (total === null) total = page.totalResultsCount;
       if (page.totalResultsCount !== total) {
-        throw new GeoNamesError('GeoNames candidate count changed during pagination');
+        throw new GeoNamesError(`GeoNames ${phase} count changed during pagination`);
       }
-      if (!page.places.length || page.places.length !== Math.min(
-        config.geonamesPageSize,
-        limit - startRow
-      )) {
-        throw new GeoNamesError('GeoNames candidate pagination made incomplete progress');
+      const limit = Math.min(total, capacity);
+      const expected = Math.min(config.geonamesPageSize, Math.max(0, limit - startRow));
+      if (page.places.length !== expected) {
+        throw new GeoNamesError(`GeoNames ${phase} pagination made incomplete progress`);
       }
-      places.push(...page.places);
+      const nextStartRow = startRow + page.places.length;
+      complete = nextStartRow >= limit;
+      await repository.saveCityPage(
+        jobId,
+        phase,
+        startRow,
+        total,
+        page.places,
+        nextStartRow,
+        complete
+      );
+      startRow = nextStartRow;
     }
-    if (places.length < limit) {
-      throw new GeoNamesError('GeoNames returned fewer candidates than its reported total');
-    }
-    return { total, places, complete: total <= capacity };
+    const pages = await repository.getCityPages(jobId, phase);
+    return {
+      total: total ?? 0,
+      places: pages.flatMap((page) => page.records),
+      complete: (total ?? 0) <= capacity
+    };
   }
 
-  async function searchAllChildren(geonameId, countryCode, onRequest) {
-    const capacity = providerCapacity(config);
-    const first = await geonames.children(
-      geonameId,
-      0,
-      config.geonamesPageSize,
-      { onRequest }
+  async function searchAllChildren(jobId, geonameId, countryCode, onRequest) {
+    const childResult = await collectSearchPages(
+      jobId,
+      'children',
+      { geonameId },
+      onRequest,
+      (filters, startRow, maxRows, options) =>
+        geonames.children(filters.geonameId, startRow, maxRows, options)
     );
-    const total = first.totalResultsCount;
-    const limit = Math.min(total, capacity);
-    const raw = [...first.places];
-    if (raw.length > limit) {
-      throw new GeoNamesError('GeoNames returned more children than its reported total');
-    }
-    if (raw.length !== Math.min(config.geonamesPageSize, limit)) {
-      throw new GeoNamesError('GeoNames returned fewer children than its reported count');
-    }
-    for (let startRow = config.geonamesPageSize; startRow < limit;
-      startRow += config.geonamesPageSize) {
-      const page = await geonames.children(
-        geonameId,
-        startRow,
-        Math.min(config.geonamesPageSize, limit - startRow),
-        { onRequest }
-      );
-      if (page.totalResultsCount !== total) {
-        throw new GeoNamesError('GeoNames child count changed during pagination');
-      }
-      if (!page.places.length || page.places.length !== Math.min(
-        config.geonamesPageSize,
-        limit - startRow
-      )) {
-        throw new GeoNamesError('GeoNames child pagination made incomplete progress');
-      }
-      raw.push(...page.places);
-    }
-    if (raw.length !== limit) {
-      throw new GeoNamesError('GeoNames child pagination returned an incomplete result set');
-    }
     const records = new Map();
     let duplicates = 0;
     let invalid = 0;
     let foreign = 0;
-    for (const item of raw) {
+    for (const item of childResult.places) {
       if (item.fcode !== 'PPLX') continue;
       const normalized = normalizeCityRecord(item, countryCode);
       if (normalized.foreign) {
@@ -341,13 +425,33 @@ function createCityDiscovery({ repository, geonames, config }) {
       }
     }
     return {
-      total,
+      total: childResult.total,
       records: [...records.values()],
       duplicates,
       invalid,
       foreign,
-      complete: total <= capacity
+      complete: childResult.complete
     };
+  }
+
+  async function resumePendingJobs() {
+    const jobs = await repository.listResumableCityJobs();
+    for (const job of jobs) await runJob(job);
+    return jobs.length;
+  }
+
+  async function listResumableJobs() {
+    return repository.listResumableCityJobs();
+  }
+
+  async function resumeJob(jobId) {
+    const job = await repository.getCityJob(jobId);
+    return job ? runJob(job) : null;
+  }
+
+  async function getStatus(jobId) {
+    const job = await repository.getCityJob(jobId);
+    return job ? cityJobResponse(job) : null;
   }
 
   function normalizeCandidates(rawPlaces, expectedCountryCode) {
@@ -370,7 +474,40 @@ function createCityDiscovery({ repository, geonames, config }) {
     return { records, duplicates, invalid, foreign };
   }
 
-  return { discover };
+  return { discover, resumePendingJobs, listResumableJobs, resumeJob, getStatus };
+}
+
+function isQuotaError(error) {
+  return error instanceof GeoNamesQuotaWaitError ||
+    error?.code === 'PROVIDER_QUOTA_EXCEEDED';
+}
+
+function quotaWaitFor(error, username) {
+  return {
+    accountKey: accountKeyFor(username),
+    reason: error.code,
+    period: error.quotaPeriod || error.limitingWindow || 'hourly',
+    providerCode: error.providerCode || null,
+    retryAt: error.retryAt
+  };
+}
+
+function cityJobResponse(job) {
+  if (!job) return null;
+  if (job.status === 'complete') return job.result;
+  return {
+    jobId: job.id,
+    status: job.status,
+    phase: job.phase,
+    ...(job.status === 'waiting_quota' ? {
+      quotaWait: {
+        reason: job.quota_reason,
+        period: job.quota_period,
+        providerCode: job.quota_provider_code,
+        retryAt: job.quota_retry_at
+      }
+    } : {})
+  };
 }
 
 function stripRecord(record) {

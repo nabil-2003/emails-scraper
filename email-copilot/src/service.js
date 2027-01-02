@@ -56,6 +56,8 @@ function createService({
 }) {
   let timer = null;
   let ticking = null;
+  let cleanupTimer = null;
+  let cleaning = null;
 
   function nowDate() {
     const value = clock();
@@ -332,6 +334,13 @@ function createService({
   async function syncChildLeads(child, parent, now) {
     if (!child.m08CopilotId || child.remotePaused || parent.remoteStoppedAt || parent.quotaExhaustedAt) return { scanned: 0, inserted: 0, complete: false };
     const cursor = { ...(child.leadCursor || {}) };
+    const revisionResult = typeof scheduler.getLeadRevision === 'function'
+      ? await scheduler.getLeadRevision(child.m08CopilotId) : null;
+    const revision = revisionResult?.revision === undefined || revisionResult?.revision === null
+      ? null : String(revisionResult.revision);
+    if (revision !== null && cursor.scanComplete && cursor.revision === revision) {
+      return { scanned: 0, inserted: 0, complete: true, unchanged: true };
+    }
     let afterEmailId = cursor.afterEmailId || null;
     let inserted = 0;
     let scanned = 0;
@@ -401,8 +410,9 @@ function createService({
       leadCursor: {
         afterEmailId,
         scanComplete: complete,
-        scanStartedAt: cursor.scanStartedAt || now.toISOString(),
-        scanFinishedAt: complete ? now.toISOString() : null
+        scanStartedAt: cursor.scanComplete ? now.toISOString() : (cursor.scanStartedAt || now.toISOString()),
+        scanFinishedAt: complete ? now.toISOString() : null,
+        revision: cursor.scanComplete ? revision : (cursor.revision ?? revision)
       }
     }, now);
     return { scanned, inserted, complete };
@@ -638,6 +648,12 @@ function createService({
     for (const parent of parents) {
       if (parent.completedAnnouncedAt) continue;
       if (parent.quotaExhaustedAt) {
+        const ambiguous = await repository.countAmbiguousQuotaBatches(parent.externalId);
+        if (ambiguous) {
+          logger?.warn?.({ externalId: parent.externalId, ambiguousBatches: ambiguous },
+            'Quota completion deferred because delivery acknowledgements remain ambiguous');
+          continue;
+        }
         const allQuotaCompleted = await completeChildrenForQuota(parent.externalId, now);
         if (!allQuotaCompleted) continue;
         try {
@@ -742,19 +758,46 @@ function createService({
     return ticking;
   }
 
+  async function cleanup() {
+    if (cleaning) return cleaning;
+    if (!config.enabled || typeof repository.cleanupCompletedParentBatch !== 'function') return null;
+    cleaning = (async () => {
+      const max = config.cleanupDryRun ? 1 : config.cleanupBatchesPerRun;
+      for (let i = 0; i < max; i += 1) {
+        const result = await repository.cleanupCompletedParentBatch({
+          batchSize: config.cleanupBatchSize,
+          dryRun: config.cleanupDryRun,
+          now: nowDate()
+        });
+        if (!result) return;
+        logger?.info?.({ ...result, component: 'completion_cleanup' }, 'Completion cleanup batch');
+        if (config.cleanupDryRun || result.nextPhase === 'done') return;
+      }
+    })().finally(() => { cleaning = null; });
+    return cleaning;
+  }
+
   function start() {
     if (!config.enabled || timer) return { started: false, enabled: config.enabled };
     timer = setInterval(() => {
       tick({ reason: 'interval' }).catch((error) => logger?.error?.({ err: error }, 'EmailCopilot tick failed'));
     }, config.pollIntervalMs);
     timer.unref?.();
+    cleanupTimer = setInterval(() => {
+      cleanup().catch((error) => logger?.error?.({ err: error, component: 'completion_cleanup' }, 'Completion cleanup failed'));
+    }, config.cleanupIntervalMs);
+    cleanupTimer.unref?.();
+    cleanup().catch((error) => logger?.error?.({ err: error, component: 'completion_cleanup' }, 'Completion cleanup failed'));
     return { started: true, enabled: true };
   }
 
   async function stop() {
     if (timer) clearInterval(timer);
     timer = null;
+    if (cleanupTimer) clearInterval(cleanupTimer);
+    cleanupTimer = null;
     if (ticking) await ticking.catch(() => {});
+    if (cleaning) await cleaning.catch(() => {});
   }
 
   async function getHealth() {
@@ -769,6 +812,7 @@ function createService({
 
   return {
     tick,
+    cleanup,
     start,
     stop,
     getHealth,

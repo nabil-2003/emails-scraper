@@ -60,6 +60,8 @@ function loadConfig(env = process.env) {
     maxRedirects: integerEnv(env, 'EXTRACTOR_MAX_REDIRECTS', 5, 0, 20),
     maxResponseBytes: integerEnv(env, 'EXTRACTOR_MAX_RESPONSE_BYTES', 2 * 1024 * 1024, 1024, 50 * 1024 * 1024),
     maxHtmlCacheBytes: integerEnv(env, 'EXTRACTOR_MAX_HTML_CACHE_BYTES', 512 * 1024, 1024, 10 * 1024 * 1024),
+    cacheCompactIntervalMs: integerEnv(env, 'EXTRACTOR_CACHE_COMPACT_INTERVAL_MS', 30000, 1000, 86400000),
+    cacheCompactBatchSize: integerEnv(env, 'EXTRACTOR_CACHE_COMPACT_BATCH_SIZE', 50, 1, 10000),
     maxTextExcerptChars: integerEnv(env, 'EXTRACTOR_MAX_TEXT_EXCERPT_CHARS', 2000, 200, 20000),
     maxAttempts: integerEnv(env, 'EXTRACTOR_MAX_ATTEMPTS', 3, 1, 10),
     retryBaseMs: integerEnv(env, 'EXTRACTOR_RETRY_BASE_MS', 1000, 0, 60000),

@@ -69,7 +69,7 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
           // A quota completion without a Maps lease is stopping independent
           // enrichment jobs. M09 retries the request after a restart; turning
           // this state into an ordinary pause could admit work again.
-          if (copilot.completionReason === 'quota_reached') continue;
+          if (['quota_reached', 'time_budget_exhausted'].includes(copilot.completionReason)) continue;
           const target = copilot.cancelRequested ? 'cancelled' : 'paused';
           const enqueue = target === 'paused' && !copilot.userPaused;
           const updated = await repository.transitionCopilot(copilot.copilotId, target, {
@@ -153,12 +153,37 @@ function createRecovery({ repository, config, clock, pipeline, logger = null }) 
     for (const copilot of paused) {
       if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;
       if (copilot.userPaused || copilot.cancelRequested) continue;
-      if (await enqueueMissing(copilot, queued, now, 'requeued scheduler-paused Copilot')) {
+      const geographic = await repository.getStage(copilot.copilotId, 'geographic');
+      const quotaWait = geographic?.checkpoint?.quotaWait;
+      const retryAt = toDate(quotaWait?.retryAt);
+      const hasQuotaWait = Boolean(quotaWait && retryAt);
+      const resumed = hasQuotaWait
+        ? await repository.transitionCopilot(
+          copilot.copilotId,
+          'waiting_for_dependencies',
+          {
+            reason: 'restored_geographic_quota_wait',
+            details: {
+              geographicJobId: geographic.checkpoint.geographicJobId,
+              retryAt
+            },
+            patch: { retryAfter: retryAt, pauseReason: null, blockingReason: null },
+            eventType: 'copilot.geographic_quota_wait_restored',
+            now
+          }
+        )
+        : copilot;
+      if (await enqueueMissing(
+        resumed || copilot,
+        queued,
+        now,
+        hasQuotaWait ? 'restored geographic quota wait' : 'requeued scheduler-paused Copilot'
+      )) {
         result.requeued += 1;
       }
     }
 
-    for (const status of ['queued', 'waiting_for_resources', 'draining']) {
+    for (const status of ['queued', 'waiting_for_resources', 'waiting_for_dependencies', 'draining']) {
       const copilots = await allWithStatus(status);
       for (const copilot of copilots) {
         if ((copilotId && copilot.copilotId !== copilotId) || skipCopilots?.has(copilot.copilotId)) continue;

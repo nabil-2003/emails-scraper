@@ -23,6 +23,12 @@ function stageMap(stages) {
   return map;
 }
 
+function withoutGeographicQuotaWait(checkpoint = {}) {
+  const remaining = { ...checkpoint };
+  delete remaining.quotaWait;
+  return remaining;
+}
+
 const OWNERSHIP_ERROR_CODES = new Set([
   'WORKER_OWNED_BY_OTHER_PLAN',
   'WORKER_BUSY',
@@ -67,6 +73,12 @@ function serializeError(error) {
 
 function classifyErrorRaw(error) {
   const code = error?.dependsOnCode || error?.code || error?.cause?.code || '';
+  if ((typeof code === 'string' && /^(22|23|42)[0-9A-Z]{3}$/.test(code)) ||
+      ['ERR_INVALID_ARG_TYPE', 'ERR_OUT_OF_RANGE', 'ERR_ASSERTION'].includes(code) ||
+      error instanceof TypeError || error instanceof ReferenceError ||
+      error instanceof SyntaxError || error instanceof RangeError) {
+    return { category: 'permanent', retryable: false, code: code || error.name || 'PROGRAMMING_ERROR' };
+  }
   if (OWNERSHIP_ERROR_CODES.has(code)) {
     return { category: 'ownership', retryable: true, code };
   }
@@ -576,10 +588,33 @@ function createPipeline({
     if (isStageDone(stage)) return { status: 'done', stage };
     const cp = stage.checkpoint || {};
     if (copilot.city) {
-      const body = await clients.geographic.discoverCity({
-        city: copilot.city,
-        country: copilot.country
-      });
+      let body;
+      if (cp.geographicJobId && clients.geographic.getCityStatus) {
+        body = await clients.geographic.getCityStatus(cp.geographicJobId);
+      } else {
+        try {
+          body = await clients.geographic.discoverCity({
+            city: copilot.city,
+            country: copilot.country
+          });
+        } catch (error) {
+          if (error?.details?.status !== 'waiting_quota') throw error;
+          body = error.details;
+        }
+      }
+      const geographicJobId = body.jobId || cp.geographicJobId || null;
+      if (body.status === 'waiting_quota') {
+        return persistGeographicQuotaWait(copilot, stage, now, body, geographicJobId);
+      }
+      if (body.status === 'failed') {
+        return scheduleStageRetry(copilot.copilotId, 'geographic', new DependencyError(
+          'City discovery failed', {
+            code: 'GEOGRAPHIC_DISCOVERY_FAILED', statusCode: 502, retryable: true
+          }
+        ), now, {
+          checkpointPatch: { geographicJobId: null, quotaWait: null }
+        });
+      }
       if (body.status === 'resolved') {
         const city = body.resolvedCity || {};
         if (!cp.cityResolved) {
@@ -605,10 +640,11 @@ function createPipeline({
             neighborhoods: Array.isArray(body.neighborhoods) ? body.neighborhoods.length : 0
           },
           checkpoint: {
-            ...cp,
+            ...withoutGeographicQuotaWait(cp),
             cityResolved: true,
             city: city.name || copilot.city,
-            geonameId: city.geonameId || null
+            geonameId: city.geonameId || null,
+            ...(geographicJobId ? { geographicJobId } : {})
           },
           eventType: 'copilot.geographic_completed',
           message: `City ${city.name || copilot.city} resolved by Geographic Discovery`,
@@ -631,7 +667,11 @@ function createPipeline({
             warnings: body.warnings || []
           },
           now,
-          checkpoint: { ...cp, cityResolutionStatus: body.status }
+          checkpoint: {
+            ...withoutGeographicQuotaWait(cp),
+            cityResolutionStatus: body.status,
+            ...(geographicJobId ? { geographicJobId } : {})
+          }
         });
       }
       throw new DependencyError(`Unexpected city discovery status: ${body.status}`, {
@@ -659,19 +699,29 @@ function createPipeline({
         externalId: body.jobId,
         status: ['complete', 'complete_with_anomalies'].includes(body.status)
           ? 'completed'
-          : (body.status === 'failed' ? 'failed' : 'running'),
-        result: { status: body.status, cached: Boolean(body.cached) }
+          : (['failed', 'partial'].includes(body.status) ? 'failed' : 'running'),
+        result: {
+          status: body.status,
+          cached: Boolean(body.cached),
+          quotaWait: body.quotaWait || null
+        }
       })
     });
     if (!stage.startedAt) {
       stage = await repository.updateStage(copilot.copilotId, 'geographic', {
         started: true,
         status: 'running',
-        externalId: job.externalId
+        externalId: job.externalId,
+        checkpoint: { ...cp, geographicJobId: job.externalId }
       }, { now });
     } else if (stage.externalId !== job.externalId) {
       stage = await repository.updateStage(copilot.copilotId, 'geographic', {
-        externalId: job.externalId
+        externalId: job.externalId,
+        checkpoint: { ...cp, geographicJobId: job.externalId }
+      }, { now });
+    } else if (cp.geographicJobId !== job.externalId) {
+      stage = await repository.updateStage(copilot.copilotId, 'geographic', {
+        checkpoint: { ...cp, geographicJobId: job.externalId }
       }, { now });
     }
     const body = await clients.geographic.getJobStatus(job.externalId);
@@ -690,8 +740,11 @@ function createPipeline({
       }),
       (value) => ['complete', 'complete_with_anomalies'].includes(value.status)
         ? 'completed'
-        : (value.status === 'partial' ? 'completed' : (value.status === 'failed' ? 'failed' : 'running'))
+        : (['partial', 'failed'].includes(value.status) ? 'failed' : 'running')
     );
+    if (body.status === 'waiting_quota') {
+      return persistGeographicQuotaWait(copilot, stage, now, body, job.externalId);
+    }
     const metrics = {
       mode: 'country_discovery',
       status: body.status,
@@ -701,13 +754,18 @@ function createPipeline({
       anomalyCount: body.anomalyCount ?? 0,
       validLocations: body.retrievedValidLocations ?? null
     };
-    if (['complete', 'complete_with_anomalies', 'partial'].includes(body.status)) {
-      const withAnomalies = body.status !== 'complete' || Number(body.anomalyCount || 0) > 0;
+    if (['complete', 'complete_with_anomalies'].includes(body.status)) {
+      const withAnomalies = body.status === 'complete_with_anomalies' ||
+        Number(body.anomalyCount || 0) > 0;
       const updated = await markStageDone(copilot.copilotId, 'geographic', {
         now,
         stageStatus: withAnomalies ? 'completed_with_anomalies' : 'completed',
         metrics,
-        checkpoint: { ...cp, geographicJobId: job.externalId, discoveryStatus: body.status },
+        checkpoint: {
+          ...withoutGeographicQuotaWait(cp),
+          geographicJobId: job.externalId,
+          discoveryStatus: body.status
+        },
         eventType: 'copilot.geographic_completed',
         message: `Geographic discovery finished with status ${body.status}`,
         outboxType: 'geographic.completed',
@@ -721,22 +779,86 @@ function createPipeline({
       await repository.updateStage(copilot.copilotId, 'search_plan', { started: true }, { now });
       return { status: 'done', stage: updated };
     }
-    if (body.status === 'failed') {
+    if (body.status === 'failed' || body.status === 'partial') {
       await repository.updateExternalJob(job.externalJobId, {
         status: 'failed',
         lastError: body.error || { message: 'Geographic discovery failed' }
       }, { now });
       return scheduleStageRetry(copilot.copilotId, 'geographic', new DependencyError(
-        'Geographic discovery failed', {
-          code: 'GEOGRAPHIC_DISCOVERY_FAILED', statusCode: 502, retryable: true
+        body.status === 'partial'
+          ? 'Geographic discovery returned an unpublished partial dataset'
+          : 'Geographic discovery failed', {
+          code: body.status === 'partial'
+            ? 'GEOGRAPHIC_DISCOVERY_INCOMPLETE'
+            : 'GEOGRAPHIC_DISCOVERY_FAILED',
+          statusCode: 502, retryable: true
         }
-      ), now);
+      ), now, {
+        checkpointPatch: {
+          geographicJobId: null,
+          quotaWait: null,
+          discoveryStatus: body.status
+        }
+      });
+    }
+    if (!['queued', 'running'].includes(body.status)) {
+      return scheduleStageRetry(copilot.copilotId, 'geographic', new DependencyError(
+        `Geographic Discovery returned unsupported status ${body.status}`, {
+          code: 'GEOGRAPHIC_DISCOVERY_INCOMPLETE', statusCode: 502, retryable: true
+        }
+      ), now, {
+        checkpointPatch: { geographicJobId: null, quotaWait: null }
+      });
     }
     await updateStageProgress(copilot.copilotId, 'geographic', {
       status: 'running', started: true, externalId: job.externalId, metrics,
-      checkpoint: { ...cp, geographicJobId: job.externalId }
+      checkpoint: {
+        ...withoutGeographicQuotaWait(cp),
+        geographicJobId: job.externalId
+      }
     }, now);
     return { status: 'active', stage, external };
+  }
+
+  async function persistGeographicQuotaWait(copilot, stage, now, body, geographicJobId) {
+    const quotaWait = body.quotaWait || {};
+    const retryAt = quotaWait.retryAt ? new Date(quotaWait.retryAt) : null;
+    if (!geographicJobId || !retryAt || !Number.isFinite(retryAt.getTime())) {
+      throw new DependencyError('Geographic Discovery returned an invalid quota-wait response', {
+        code: 'INVALID_GEOGRAPHIC_QUOTA_WAIT',
+        statusCode: 502,
+        retryable: true
+      });
+    }
+    const wait = {
+      reason: quotaWait.reason || body.error || 'PROVIDER_QUOTA_WAIT',
+      period: quotaWait.period || quotaWait.limitingWindow || 'hourly',
+      providerCode: quotaWait.providerCode || null,
+      retryAt: retryAt.toISOString()
+    };
+    const checkpoint = {
+      ...stage.checkpoint,
+      geographicJobId,
+      quotaWait: wait
+    };
+    await updateStageProgress(copilot.copilotId, 'geographic', {
+      status: 'waiting_for_dependencies',
+      started: true,
+      externalId: geographicJobId,
+      metrics: { mode: copilot.city ? 'city_lookup' : 'country_discovery', status: body.status, ...wait },
+      lastError: null,
+      checkpoint
+    }, now, {
+      eventType: 'copilot.geographic_waiting_for_quota',
+      message: 'Geographic Discovery is waiting for GeoNames quota',
+      details: { geographicJobId, ...wait }
+    });
+    return {
+      status: 'dependency_wait',
+      stage: 'geographic',
+      geographicJobId,
+      ...wait
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -795,7 +917,7 @@ function createPipeline({
         await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
         await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
           ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
-        }, now);
+        }, { now });
         await repository.recordEvent(copilot.copilotId, 'search.plan_resumed', {
           stage: 'search_plan',
           message: 'Paused search plan resumed by orchestrator',
@@ -810,7 +932,7 @@ function createPipeline({
           await guardedResume(copilot.copilotId, () => clients.planner.resumePlan(planId), () => clients.planner.pausePlan(planId));
           await repository.setCheckpoint(copilot.copilotId, 'stage:search_plan', {
             ...cp, planId, resumeRequestedForAttempt: stage.attemptCount
-          }, now);
+          }, { now });
           await repository.recordEvent(copilot.copilotId, 'search.plan_resumed', {
             stage: 'search_plan',
             message: 'Failed search plan resumed for another attempt',
@@ -1242,7 +1364,7 @@ function createPipeline({
         }
         await repository.setCheckpoint(copilot.copilotId, 'stage:coverage', {
           ...cp, planId, coverageMode: 'm04_plan', resumeRequestedForAttempt: stage.attemptCount
-        }, now);
+        }, { now });
         return { status: 'active', stage };
       }
     }
@@ -2027,7 +2149,7 @@ function createPipeline({
         }
       }
       if (lease.releaseReason !== 'round_robin_quantum_expired' ||
-          copilot.completionReason === 'quota_reached') {
+          ['quota_reached', 'time_budget_exhausted'].includes(copilot.completionReason)) {
         await releaseActiveJobs(copilot.copilotId, now);
       }
       await setWorkState(copilot.copilotId, {
@@ -2044,7 +2166,7 @@ function createPipeline({
       // Re-confirm worker ownership and release on every attempt. Persisted
       // checkpoints never allow the slot to be freed without M04 confirmation.
       state = { ...state, workerReleased: false };
-      if (copilot.completionReason === 'quota_reached') {
+      if (['quota_reached', 'time_budget_exhausted'].includes(copilot.completionReason)) {
         await releaseActiveJobs(copilot.copilotId, now);
       }
     }
@@ -2250,29 +2372,29 @@ function createPipeline({
               ? 'retrying'
               : 'paused';
     const userPaused = Boolean(copilot.userPaused);
-    const reason = copilot.completionReason === 'quota_reached'
-      ? 'quota_reached'
+    const reason = ['quota_reached', 'time_budget_exhausted'].includes(copilot.completionReason)
+      ? copilot.completionReason
       : userPaused
         ? 'user_pause'
         : copilot.cancelRequested
           ? 'user_cancel'
           : (state.pauseReason || lease.releaseReason || copilot.pauseReason || 'paused');
-    const isQuotaReached = reason === 'quota_reached';
-    const effectiveTarget = isQuotaReached ? 'completed' : target;
+    const successfulStop = ['quota_reached', 'time_budget_exhausted'].includes(reason);
+    const effectiveTarget = successfulStop ? 'completed' : target;
     const result = await repository.finalizeLease({
       leaseId: lease.leaseId,
       state: 'released',
       copilotStatus: effectiveTarget,
       reason,
-      completionType: isQuotaReached ? 'external' : null,
-      completionReason: isQuotaReached
-        ? 'quota_reached'
+      completionType: successfulStop ? (reason === 'quota_reached' ? 'external' : 'natural') : null,
+      completionReason: successfulStop
+        ? reason
         : (effectiveTarget === 'cancelled'
           ? 'cancelled_by_request'
           : (effectiveTarget === 'failed' ? 'stage_failed' : null)),
-      enqueue: !isQuotaReached && ((effectiveTarget === 'paused' && !userPaused) || effectiveTarget === 'retrying'),
+      enqueue: !successfulStop && ((effectiveTarget === 'paused' && !userPaused) || effectiveTarget === 'retrying'),
       patch: {
-        userPaused: isQuotaReached ? false : userPaused,
+        userPaused: successfulStop ? false : userPaused,
         pauseReason: effectiveTarget === 'paused' ? reason : null
       },
       details: {
@@ -2611,7 +2733,7 @@ function createPipeline({
       return {
         status: 'completed',
         completionType: external ? 'external' : 'natural',
-        completionReason: external ? 'external_completion_drained' : 'scope_completed',
+        completionReason: external ? 'external_completion_drained' : 'coverage_exhausted',
         completion
       };
     }

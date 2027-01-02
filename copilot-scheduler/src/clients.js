@@ -92,6 +92,9 @@ function createClients({ config, fetchImpl = globalThis.fetch, logger = null }) 
       }),
     getJobStatus: (jobId) =>
       request('geographic-discovery', geographicBase, 'GET', `/discover/${jobId}/status`),
+    getCityStatus: (jobId) =>
+      request('geographic-discovery', geographicBase, 'GET',
+        `/discover/city/${encodeURIComponent(jobId)}/status`),
     getAnomalies: (jobId, { limit = 100, offset = 0 } = {}) =>
       request('geographic-discovery', geographicBase, 'GET',
         `/discover/${jobId}/anomalies${queryString({ limit, offset })}`)

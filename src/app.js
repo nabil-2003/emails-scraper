@@ -2,7 +2,7 @@
 
 const Fastify = require('fastify');
 const { normalizeCountry } = require('./country');
-const { GeoNamesError } = require('./geonames');
+const { GeoNamesError, GeoNamesQuotaWaitError } = require('./geonames');
 
 function createApp({ repository, service, config, logger = true }) {
   const app = Fastify({
@@ -26,6 +26,18 @@ function createApp({ repository, service, config, logger = true }) {
       status: healthy ? 'ok' : 'unavailable',
       checks
     });
+  });
+
+  app.get('/quota', async (request, reply) => {
+    try {
+      return await service.getQuotaStatus();
+    } catch (error) {
+      request.log.error({ err: error }, 'GeoNames quota status unavailable');
+      return reply.code(503).send({
+        error: 'QUOTA_STATUS_UNAVAILABLE',
+        message: 'GeoNames quota status is unavailable'
+      });
+    }
   });
 
   app.post('/discover', {
@@ -71,6 +83,12 @@ function createApp({ repository, service, config, logger = true }) {
   }, async (request, reply) => {
     try {
       const result = await service.discoverCity(request.body);
+      if (result.status === 'waiting_quota') {
+        return reply.code(503).send(result);
+      }
+      if (['queued', 'running'].includes(result.status)) {
+        return reply.code(202).send(result);
+      }
       return reply.code(result.status === 'not_found' ? 404 : 200).send(result);
     } catch (error) {
       if (error instanceof TypeError || error instanceof RangeError) {
@@ -84,11 +102,47 @@ function createApp({ repository, service, config, logger = true }) {
         return reply.code(statusCode).send({
           error: error.code,
           message: error.message,
-          providerCode: error.providerCode
+          providerCode: error.providerCode,
+          ...(error.quotaPeriod ? { quotaPeriod: error.quotaPeriod } : {})
+        });
+      }
+      if (error instanceof GeoNamesQuotaWaitError) {
+        return reply.code(503).send({
+          error: error.code,
+          message: error.message,
+          limitingWindow: error.limitingWindow,
+          retryAt: error.retryAt,
+          serverTime: error.serverTime,
+          hourly: error.hourly,
+          daily: error.daily
         });
       }
       throw error;
     }
+  });
+
+  app.get('/discover/city/:jobId/status', {
+    schema: {
+      params: {
+        type: 'object',
+        required: ['jobId'],
+        properties: {
+          jobId: {
+            type: 'string',
+            pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          }
+        }
+      }
+    }
+  }, async (request, reply) => {
+    const status = await service.getCityStatus(request.params.jobId);
+    if (!status) {
+      return reply.code(404).send({
+        error: 'CITY_JOB_NOT_FOUND',
+        message: `No city discovery job exists with id ${request.params.jobId}`
+      });
+    }
+    return status;
   });
 
   app.get('/discover/:jobId/status', {

@@ -9,11 +9,13 @@ echo "========================================"
 
 START=$(date +%s)
 
-echo "=== M08 AUTOMATED TESTS ==="
-npm run test:copilot-scheduler
+if [ "${M09_SKIP_AUTOMATED_TESTS:-0}" != 1 ]; then
+  echo "=== M08 AUTOMATED TESTS ==="
+  npm run test:copilot-scheduler
 
-echo "=== M09 AUTOMATED TESTS ==="
-npm run test:email-copilot
+  echo "=== M09 AUTOMATED TESTS ==="
+  npm run test:email-copilot
+fi
 
 node <<'NODE'
 const { spawn } = require('node:child_process');
@@ -30,11 +32,18 @@ const {
 const runId = `${Date.now()}_${process.pid}`;
 const dbName = `m09_validation_${runId}`;
 const logDir = `/tmp/${dbName}`;
-process.env.PGPASSWORD ||= 'geographic';
-const baseDb = 'postgres://geographic@127.0.0.1:5433';
+if (!process.env.TEST_DATABASE_URL) process.env.PGPASSWORD ||= 'geographic';
+const baseUrl = new URL(process.env.TEST_DATABASE_URL || 'postgres://geographic@127.0.0.1:5433/postgres');
+const adminUrl = new URL(baseUrl);
+adminUrl.pathname = '/postgres';
+const databaseUrlFor = name => {
+  const url = new URL(baseUrl);
+  url.pathname = `/${name}`;
+  return url.toString();
+};
 
 const admin = new Pool({
-  connectionString: `${baseDb}/postgres`
+  connectionString: adminUrl.toString()
 });
 
 let db;
@@ -232,7 +241,7 @@ async function main() {
   await admin.query(`CREATE DATABASE "${dbName}"`);
   dbCreated = true;
 
-  const databaseUrl = `${baseDb}/${dbName}`;
+  const databaseUrl = databaseUrlFor(dbName);
 
   db = new Pool({
     connectionString: databaseUrl
@@ -423,11 +432,21 @@ async function main() {
     }
   );
 
+  const scansBeforeIdle = (fs.readFileSync(`${logDir}/m09.log`, 'utf8')
+    .match(/"scanned":205,/g) || []).length;
   await sleep(6000);
 
   assert.deepEqual(await stats(), initial);
+  const scansAfterIdle = (fs.readFileSync(`${logDir}/m09.log`, 'utf8')
+    .match(/"scanned":205,/g) || []).length;
+  assert.equal(scansAfterIdle, scansBeforeIdle,
+    'unchanged lead revision must not trigger another full scan after restart');
+  const revision = await db.query(`SELECT lead_cursor->>'revision' AS revision
+    FROM email_copilot.child_copilots WHERE child_id = $1`, [childId]);
+  assert.ok(revision.rows[0].revision);
 
   pass('Restart without duplicate delivery');
+  pass('Persisted lead revision skips unchanged scans');
 
   await injectLeads(206, 220, childId);
 

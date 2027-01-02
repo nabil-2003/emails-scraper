@@ -49,6 +49,7 @@ function createFixtureGeoNames() {
       if (countryCode === 'MA') {
         throw new GeoNamesError('fixture quota reached', {
           providerCode: 11,
+          retryAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
           quota: true
         });
       }
@@ -102,7 +103,13 @@ async function waitForStatus(service, jobId) {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     const status = await service.getStatus(jobId);
-    if (['complete', 'complete_with_anomalies', 'partial', 'failed'].includes(status.status)) {
+    if ([
+      'complete',
+      'complete_with_anomalies',
+      'partial',
+      'failed',
+      'waiting_quota'
+    ].includes(status.status)) {
       return status;
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -297,10 +304,10 @@ async function main() {
     assert.ok(['complete', 'complete_with_anomalies'].includes(recoveredStatus.status));
     assert.equal(recoveredStatus.retrievedValidLocations, 3);
 
-    const failed = await service.discover({ country: 'Morocco' });
-    const failedStatus = await waitForStatus(service, failed.jobId);
-    assert.equal(failedStatus.status, 'failed');
-    assert.match(failedStatus.error, /quota reached/);
+    const quotaWait = await service.discover({ country: 'Morocco' });
+    const quotaWaitStatus = await waitForStatus(service, quotaWait.jobId);
+    assert.equal(quotaWaitStatus.status, 'waiting_quota');
+    assert.equal(quotaWaitStatus.quotaWait.providerCode, 11);
     assert.equal(await repository.getPublishedCountry('MA'), null);
 
     const publishedBeforeFailedRefresh = await repository.getPublishedCountry('XK');
@@ -310,6 +317,7 @@ async function main() {
         async countryInfo() {
           throw new GeoNamesError('fixture refresh quota reached', {
             providerCode: 11,
+            retryAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
             quota: true
           });
         },
@@ -320,12 +328,15 @@ async function main() {
       config,
       logger
     });
-    const failedRefresh = await failingService.discover({
+    const quotaWaitRefresh = await failingService.discover({
       country: 'XK',
       refresh: true
     });
-    const failedRefreshStatus = await waitForStatus(failingService, failedRefresh.jobId);
-    assert.equal(failedRefreshStatus.status, 'failed');
+    const quotaWaitRefreshStatus = await waitForStatus(
+      failingService,
+      quotaWaitRefresh.jobId
+    );
+    assert.equal(quotaWaitRefreshStatus.status, 'waiting_quota');
     assert.equal(
       (await repository.getPublishedCountry('XK')).published_job_id,
       publishedBeforeFailedRefresh.published_job_id
@@ -346,10 +357,10 @@ async function main() {
       cacheProviderCallsAdded,
       checkpointResumeStatus: recoveredStatus.status,
       checkpointResumeLocations: recoveredStatus.retrievedValidLocations,
-      quotaFailureStatus: failedStatus.status,
-      publishedDatasetPreservedOnFailure: true,
-      failedRefreshStatus: failedRefreshStatus.status,
-      publishedDatasetPreservedOnFailedRefresh: true
+      quotaWaitStatus: quotaWaitStatus.status,
+      publishedDatasetPreservedDuringQuotaWait: true,
+      quotaWaitRefreshStatus: quotaWaitRefreshStatus.status,
+      publishedDatasetPreservedDuringQuotaWaitRefresh: true
     }, null, 2));
 
     await app.close();

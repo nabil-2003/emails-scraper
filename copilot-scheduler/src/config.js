@@ -31,6 +31,7 @@ function loadConfig(env = process.env) {
     throw new Error('COPILOT_SCHEDULER_MAPS_WORKER_SLOTS must be 1: the validated M04 worker supports one active execution slot');
   }
   const quantumSeconds = numberEnv(env, 'COPILOT_SCHEDULER_QUANTUM_SECONDS', 600, 0.001, 86400);
+  const activeScrapeMinutes = numberEnv(env, 'COPILOT_ACTIVE_SCRAPE_MAX_MINUTES', 90, 0.001, 525600);
   const leaseSeconds = numberEnv(env, 'COPILOT_SCHEDULER_LEASE_SECONDS', 30, 1, 3600);
   return {
     host: env.COPILOT_SCHEDULER_HOST || env.M08_HOST || '0.0.0.0',
@@ -53,6 +54,7 @@ function loadConfig(env = process.env) {
     requestTimeoutMs: integerEnv(env, 'COPILOT_SCHEDULER_REQUEST_TIMEOUT_MS', 30000, 100, 600000),
 
     quantumMs: Math.round(quantumSeconds * 1000),
+    activeScrapeBudgetMs: Math.round(activeScrapeMinutes * 60000),
     leaseMs: Math.round(leaseSeconds * 1000),
     leaseRenewIntervalMs: integerEnv(
       env, 'COPILOT_SCHEDULER_LEASE_RENEW_INTERVAL_MS',

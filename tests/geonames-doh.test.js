@@ -14,7 +14,13 @@ const providerConfig = {
   geonamesMaxStartRow: 5000,
   geonamesRateIntervalMs: 0,
   geonamesRetryAttempts: 0,
-  geonamesRetryBaseMs: 1
+  geonamesRetryBaseMs: 1,
+  geonamesQuotaManager: {
+    admit: async () => ({ allowed: true }),
+    release: async () => {},
+    getStatus: async () => ({}),
+    recordProviderCooldown: async () => '2027-01-02T00:00:00.000Z'
+  }
 };
 
 test('GeoNames DoH defaults do not enable conventional DNS or embed provider addresses', () => {

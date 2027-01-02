@@ -208,6 +208,10 @@ function createApp({ service, logger = true }) {
     });
   });
 
+  app.get('/copilots/:copilotId/leads/revision', {
+    schema: { params: idParams() }
+  }, async (request) => service.getCopilotLeadRevision(request.params.copilotId));
+
   app.get('/copilots/:copilotId/businesses', {
     schema: { params: idParams(), querystring: paginatedQuery() }
   }, async (request) => {

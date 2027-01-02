@@ -111,6 +111,7 @@ class ExtractionService {
     this.leaseSeconds = 120;
     this.started = false;
     this.stopping = false;
+    this.cacheCompactionInFlight = null;
     this.stats = {
       jobsStarted: 0,
       jobsCompleted: 0,
@@ -207,6 +208,20 @@ class ExtractionService {
       });
     }, 5000);
     this.recoveryTimer.unref?.();
+    const compactCache = () => {
+      if (this.cacheCompactionInFlight || !this.repository.compactParsedCacheHtmlBatch) return;
+      this.cacheCompactionInFlight = this.repository.compactParsedCacheHtmlBatch(
+        this.config.cacheCompactBatchSize || 50
+      ).then((rows) => {
+        if (rows) this.logger?.info?.({ rows, component: 'crawl_cache_compaction' },
+          'Removed redundant cached HTML');
+      }).catch((error) => {
+        this.logger?.warn?.({ err: error }, 'Crawl cache compaction failed');
+      }).finally(() => { this.cacheCompactionInFlight = null; });
+    };
+    this.cacheCompactionTimer = setInterval(compactCache, this.config.cacheCompactIntervalMs || 30000);
+    this.cacheCompactionTimer.unref?.();
+    compactCache();
     this.dispatchTimer = setInterval(() => { void this.dispatchJobs(); }, 1000);
     this.dispatchTimer.unref?.();
     await this.dispatchJobs();
@@ -217,12 +232,14 @@ class ExtractionService {
     this.started = false;
     this.stopping = true;
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+    if (this.cacheCompactionTimer) clearInterval(this.cacheCompactionTimer);
     if (this.dispatchTimer) clearInterval(this.dispatchTimer);
     for (const control of this.jobControls.values()) {
       control.abort.abort();
     }
     const pending = [...this.jobLoops.values()];
     await Promise.allSettled(pending);
+    if (this.cacheCompactionInFlight) await this.cacheCompactionInFlight;
     this.jobLoops.clear();
     this.jobControls.clear();
     this.domainScheduler.domains.clear();
@@ -882,30 +899,24 @@ class ExtractionService {
     if (browserResult?.deferred) {
       const delayMs = browserResult.retryAfterMs || 1000;
       const nextAttemptAt = new Date(this.clock() + delayMs).toISOString();
-      if (browserResult.reason === 'browser_busy') {
-        await this.writeCacheSuccess({
-          pageTask,
-          result,
-          extraction,
-          pageKind: pageTask.page_kind || 'other',
-          fetchMethod: 'http'
-        }).catch(() => {});
-        await this.repository.releasePageTask(pageTask.page_task_id, {
-          decrementAttempt: true,
-          workerId: this.config.workerId,
-          leaseGeneration: pageTask.lease_generation,
-          nextAttemptAt,
-          metadata: { browserFallbackPending: true, retryDelayMs: delayMs, deferred: true }
-        });
-        return { deferred: true, retryAfterMs: delayMs };
-      }
-      await this.repository.failPageTask(pageTask.page_task_id, {
-        status: 'pending',
-        failureReason: 'domain_backoff',
-        nextAttemptAt,
-        metadata: { retryDelayMs: delayMs, deferred: true, browserFallbackPending: true },
+      await this.writeCacheSuccess({
+        pageTask,
+        result,
+        extraction,
+        pageKind: pageTask.page_kind || 'other',
+        fetchMethod: 'http'
+      }).catch(() => {});
+      await this.repository.releasePageTask(pageTask.page_task_id, {
+        decrementAttempt: true,
         workerId: this.config.workerId,
-        leaseGeneration: pageTask.lease_generation
+        leaseGeneration: pageTask.lease_generation,
+        nextAttemptAt,
+        metadata: {
+          browserFallbackPending: true,
+          retryDelayMs: delayMs,
+          deferred: true,
+          reason: browserResult.reason || 'domain_backoff'
+        }
       });
       return { deferred: true, retryAfterMs: delayMs };
     }
@@ -1055,9 +1066,8 @@ class ExtractionService {
       const reserved = this.reserveDomain(hostname, control.abort.signal);
       if (!reserved?.release) {
         const delayMs = reserved?.delayMs || 1000;
-        await this.repository.failPageTask(pageTask.page_task_id, {
-          status: 'pending',
-          failureReason: 'domain_backoff',
+        await this.repository.releasePageTask(pageTask.page_task_id, {
+          decrementAttempt: true,
           nextAttemptAt: new Date(this.clock() + delayMs).toISOString(),
           metadata: { retryDelayMs: delayMs, deferred: true },
           workerId: this.config.workerId,
@@ -1217,9 +1227,9 @@ class ExtractionService {
 
   async writeCacheSuccess({ pageTask, result, extraction, pageKind, fetchMethod }) {
     try {
-      const html = typeof result.html === 'string' && result.html.length <= this.config.maxHtmlCacheBytes
-        ? result.html
-        : null;
+      // The parsed occurrences/links below are the reusable cache value.
+      // Keeping the source HTML as well duplicated the largest TOAST payload.
+      const html = null;
       const htmlBytes = result.bytes ?? (result.html ? Buffer.byteLength(result.html) : null);
       const contentHash = createHash('sha256')
         .update(typeof result.html === 'string' ? result.html : JSON.stringify(extraction))

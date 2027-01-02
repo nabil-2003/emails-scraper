@@ -814,7 +814,174 @@ class CopilotSchedulerRepository {
     return leaseToJson(result.rows[0]);
   }
 
-  async beginQuotaCompletion(copilotId, { now }) {
+  async listActiveScrapeGroups(now) {
+    if (!this.scrapeActivitySchemasReady) {
+      const schemas = await this.pool.query(
+        `SELECT to_regclass('maps_worker.worker_state') IS NOT NULL
+             AND to_regclass('maps_worker.executions') IS NOT NULL
+             AND to_regclass('maps_worker.detail_tasks') IS NOT NULL
+             AND to_regclass('maps_worker.detail_task_members') IS NOT NULL
+             AND to_regclass('coverage_engine.zones') IS NOT NULL
+             AND to_regclass('email_extractor.website_tasks') IS NOT NULL
+             AND to_regclass('email_extractor.page_tasks') IS NOT NULL AS ready`
+      );
+      if (!schemas.rows[0].ready) return [];
+      this.scrapeActivitySchemasReady = true;
+    }
+    const result = await this.pool.query(
+      `WITH active_plans AS (
+         SELECT ws.plan_id FROM maps_worker.worker_state ws
+         JOIN maps_worker.executions x ON x.execution_id = ws.current_execution_id
+         WHERE ws.status = 'running' AND x.status = 'running'
+           AND x.lease_expires_at > $1 AND ws.plan_id IS NOT NULL
+         UNION
+         SELECT m.plan_id FROM maps_worker.detail_tasks t
+         JOIN maps_worker.detail_task_members m ON m.task_id = t.task_id
+         WHERE t.status = 'running' AND t.lease_expires_at > $1 AND m.plan_id IS NOT NULL
+       ), active_copilots AS (
+         SELECT e.copilot_id FROM ${SCHEMA}.external_jobs e
+         JOIN active_plans p ON p.plan_id::text = e.request_payload->>'planId'
+         WHERE e.kind = 'm04.execution'
+         UNION
+         SELECT s.copilot_id FROM ${SCHEMA}.copilot_pipeline_stages s
+         JOIN coverage_engine.zones z ON z.coverage_id::text = s.external_id
+         JOIN active_plans p ON p.plan_id = z.plan_id
+         WHERE s.stage = 'coverage'
+         UNION
+         SELECT e.copilot_id FROM ${SCHEMA}.external_jobs e
+         JOIN email_extractor.website_tasks w ON w.job_id::text = e.external_id
+         JOIN email_extractor.jobs j ON j.job_id = w.job_id
+         WHERE e.kind = 'm07.extraction_job' AND j.status = 'running' AND w.status = 'running'
+           AND w.lease_expires_at > $1
+         UNION
+         SELECT e.copilot_id FROM ${SCHEMA}.external_jobs e
+         JOIN email_extractor.page_tasks pt ON pt.job_id::text = e.external_id
+         JOIN email_extractor.jobs j ON j.job_id = pt.job_id
+         WHERE e.kind = 'm07.extraction_job' AND j.status = 'running' AND pt.status = 'running'
+           AND pt.lease_expires_at > $1
+       )
+       SELECT DISTINCT COALESCE(NULLIF(BTRIM(c.completion_conditions->>'schedulingGroup'), ''),
+                                c.copilot_id) AS scheduling_group
+       FROM active_copilots a JOIN ${SCHEMA}.copilots c ON c.copilot_id = a.copilot_id
+       WHERE c.status NOT IN ('completed', 'failed', 'cancelled')`,
+      [now]
+    );
+    return result.rows.map((row) => row.scheduling_group);
+  }
+
+  async observeActiveScrapeGroups(groups, { now, ownerId, budgetMs, maxGapMs }) {
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime()) ||
+        !Number.isSafeInteger(budgetMs) || budgetMs < 1 ||
+        !Number.isSafeInteger(maxGapMs) || maxGapMs < 1 ||
+        typeof ownerId !== 'string' || !ownerId) {
+      throw new TypeError('Invalid active scraping accounting arguments');
+    }
+    const unique = [...new Set(groups.filter((group) => typeof group === 'string' && group))];
+    return this.withTransaction(async (client) => {
+      await client.query(
+        `UPDATE ${SCHEMA}.parent_scrape_budgets
+         SET last_confirmed_at = NULL, last_owner_id = NULL, updated_at = $2
+         WHERE last_confirmed_at IS NOT NULL
+           AND NOT (scheduling_group = ANY($1::text[]))`, [unique, now]
+      );
+      if (unique.length) {
+        await client.query(
+          `INSERT INTO ${SCHEMA}.parent_scrape_budgets
+             (scheduling_group, budget_ms, updated_at)
+           SELECT unnest($1::text[]), $2, $3
+           ON CONFLICT (scheduling_group) DO NOTHING`, [unique, budgetMs, now]
+        );
+        await client.query(
+          `UPDATE ${SCHEMA}.parent_scrape_budgets SET
+             consumed_ms = consumed_ms + CASE
+               WHEN exhausted_at IS NULL AND last_owner_id = $3
+                 AND last_confirmed_at IS NOT NULL
+                 AND $2::timestamptz >= last_confirmed_at
+                 AND $2::timestamptz - last_confirmed_at <= $4::bigint * interval '1 millisecond'
+               THEN (EXTRACT(EPOCH FROM ($2::timestamptz - last_confirmed_at)) * 1000)::bigint
+               ELSE 0 END,
+             last_confirmed_at = $2, last_owner_id = $3, updated_at = $2
+           WHERE scheduling_group = ANY($1::text[])`, [unique, now, ownerId, maxGapMs]
+        );
+        await client.query(
+          `UPDATE ${SCHEMA}.parent_scrape_budgets
+           SET exhausted_at = $2, updated_at = $2
+           WHERE scheduling_group = ANY($1::text[]) AND exhausted_at IS NULL
+             AND consumed_ms >= budget_ms`, [unique, now]
+        );
+      }
+      const observed = await client.query(
+        `SELECT scheduling_group, budget_ms, consumed_ms, exhausted_at
+         FROM ${SCHEMA}.parent_scrape_budgets
+         WHERE scheduling_group = ANY($1::text[])`, [unique]
+      );
+      return observed.rows.map((row) => ({
+        schedulingGroup: row.scheduling_group,
+        budgetMs: Number(row.budget_ms), consumedMs: Number(row.consumed_ms),
+        exhaustedAt: row.exhausted_at
+      }));
+    });
+  }
+
+  async listDueScrapeBudgetCompletions(now) {
+    const result = await this.pool.query(
+      `SELECT c.copilot_id, b.scheduling_group, b.consumed_ms, b.budget_ms
+       FROM ${SCHEMA}.parent_scrape_budgets b
+       JOIN ${SCHEMA}.copilots c ON
+         COALESCE(NULLIF(BTRIM(c.completion_conditions->>'schedulingGroup'), ''), c.copilot_id)
+           = b.scheduling_group
+       WHERE b.exhausted_at IS NOT NULL
+         AND (b.completion_retry_at IS NULL OR b.completion_retry_at <= $1)
+         AND c.status NOT IN ('completed', 'failed', 'cancelled', 'blocked')
+         AND (NOT c.user_paused OR c.completion_reason = 'time_budget_exhausted')
+         AND NOT (c.status = 'pausing' AND EXISTS
+           (SELECT 1 FROM ${SCHEMA}.scheduling_leases l
+            WHERE l.copilot_id = c.copilot_id AND l.state IN ('active', 'releasing')))
+       ORDER BY b.exhausted_at, c.copilot_id`, [now]
+    );
+    return result.rows.map((row) => ({ copilotId: row.copilot_id,
+      schedulingGroup: row.scheduling_group, consumedMs: Number(row.consumed_ms),
+      budgetMs: Number(row.budget_ms) }));
+  }
+
+  async getScrapeBudgetForCopilot(copilotId) {
+    const result = await this.pool.query(
+      `SELECT b.budget_ms, b.consumed_ms, b.last_confirmed_at, b.exhausted_at
+       FROM ${SCHEMA}.copilots c
+       JOIN ${SCHEMA}.parent_scrape_budgets b ON b.scheduling_group =
+         COALESCE(NULLIF(BTRIM(c.completion_conditions->>'schedulingGroup'), ''), c.copilot_id)
+       WHERE c.copilot_id = $1`, [copilotId]
+    );
+    if (!result.rowCount) return null;
+    const row = result.rows[0];
+    return { budgetMs: Number(row.budget_ms), consumedMs: Number(row.consumed_ms),
+      remainingMs: Math.max(0, Number(row.budget_ms) - Number(row.consumed_ms)),
+      lastConfirmedAt: row.last_confirmed_at, exhaustedAt: row.exhausted_at };
+  }
+
+  async deferScrapeBudgetCompletion(group, { now, baseMs, maxMs }) {
+    await this.pool.query(
+      `UPDATE ${SCHEMA}.parent_scrape_budgets SET
+         completion_attempts = completion_attempts + 1,
+         completion_retry_at = $2::timestamptz +
+           LEAST($4::bigint, $3::bigint * power(2, LEAST(completion_attempts, 20)))
+             * interval '1 millisecond',
+         updated_at = $2 WHERE scheduling_group = $1`, [group, now, baseMs, maxMs]
+    );
+  }
+
+  async clearScrapeBudgetCompletionRetry(group, now) {
+    await this.pool.query(
+      `UPDATE ${SCHEMA}.parent_scrape_budgets SET
+         completion_attempts = 0, completion_retry_at = NULL, updated_at = $2
+       WHERE scheduling_group = $1 AND completion_attempts <> 0`, [group, now]
+    );
+  }
+
+  async beginQuotaCompletion(copilotId, { now, reason = 'quota_reached' }) {
+    if (!['quota_reached', 'time_budget_exhausted'].includes(reason)) {
+      throw new TypeError('Invalid successful completion reason');
+    }
     return this.withTransaction(async (client) => {
       const copilot = await this._getCopilotForUpdate(client, copilotId);
       if (!copilot) return null;
@@ -830,17 +997,18 @@ class CopilotSchedulerRepository {
         status: 'pausing', userPaused: true,
         externalCompletionRequested: true,
         externalCompletionRequestedAt: copilot.external_completion_requested_at || now,
-        completionType: 'external', completionReason: 'quota_reached',
+        completionType: reason === 'quota_reached' ? 'external' : 'natural', completionReason: reason,
         blockingReason: null, retryAfter: null
       }, now);
       await this._removeQueue(client, copilotId);
       if (copilot.status !== 'pausing') {
         await this._transition(client, copilotId, copilot.status, 'pausing', {
-          reason: 'quota_reached', now
+          reason, now
         });
       }
       await this._event(client, copilotId, 'copilot.quota_completion_requested', {
-        message: 'Quota completion claimed; stopping external work before terminal transition', now
+        message: 'Successful completion claimed; stopping external work before terminal transition',
+        details: { reason }, now
       });
       return { copilot: copilotToJson(updated), lease: null };
     });
@@ -855,9 +1023,20 @@ class CopilotSchedulerRepository {
       const copilot = await this._getCopilotForUpdate(client, copilotId);
       if (!copilot) return null;
       if (copilot.user_paused || copilot.cancel_requested ||
-          !['queued', 'paused', 'waiting_for_resources', 'retrying', 'draining'].includes(copilot.status) ||
+          !['queued', 'paused', 'waiting_for_resources', 'waiting_for_dependencies',
+            'retrying', 'draining'].includes(copilot.status) ||
+          (copilot.status === 'waiting_for_dependencies' &&
+           (!copilot.retry_after || new Date(copilot.retry_after).getTime() > new Date(now).getTime())) ||
           (copilot.status === 'retrying' && copilot.retry_after &&
            new Date(copilot.retry_after).getTime() > new Date(now).getTime())) return null;
+      const exhausted = await client.query(
+        `SELECT 1 FROM ${SCHEMA}.parent_scrape_budgets b
+         WHERE b.scheduling_group = COALESCE(
+           NULLIF(BTRIM($1::jsonb->>'schedulingGroup'), ''), $2)
+           AND b.consumed_ms >= b.budget_ms`,
+        [JSON.stringify(copilot.completion_conditions || {}), copilotId]
+      );
+      if (exhausted.rowCount) return null;
       const existingForCopilot = await client.query(
         `SELECT 1 FROM ${SCHEMA}.scheduling_leases
          WHERE copilot_id = $1 AND state IN ('active', 'releasing')`,
@@ -1166,7 +1345,11 @@ class CopilotSchedulerRepository {
       const copilotPatch = {
         ...patch,
         status: copilotStatus,
-        pauseReason: terminal ? null : (reason || patch.pauseReason || current.pause_reason),
+        pauseReason: terminal ? null : (
+          patch.pauseReason === undefined
+            ? (reason || current.pause_reason)
+            : patch.pauseReason
+        ),
         cumulativeDiscoveryMs: Number(current.cumulative_discovery_ms || 0) + activeDeltaMs
       };
       if (completionType !== null) copilotPatch.completionType = completionType;
@@ -1695,7 +1878,13 @@ class CopilotSchedulerRepository {
     return result.rows.map(checkpointToJson);
   }
 
-  async setCheckpoint(copilotId, checkpointKey, cursor, { now } = { now: new Date() }) {
+  async setCheckpoint(copilotId, checkpointKey, cursor, options = { now: new Date() }) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        options instanceof Date || !Object.hasOwn(options, 'now') ||
+        !(options.now instanceof Date) || !Number.isFinite(options.now.getTime())) {
+      throw new TypeError('setCheckpoint options must contain a valid Date in { now }');
+    }
+    const { now } = options;
     const result = await this.pool.query(
       `INSERT INTO ${SCHEMA}.checkpoints
          (copilot_id, checkpoint_key, cursor, updated_at)
@@ -1839,16 +2028,33 @@ class CopilotSchedulerRepository {
 
   async upsertBusinessMembers(copilotId, items, { now } = { now: new Date() }) {
     if (!Array.isArray(items) || items.length === 0) return 0;
-    return this.withTransaction(async (client) => {
-      let count = 0;
-      for (const item of items) {
-        if (!item || !item.businessId) continue;
-        await client.query(
-          `INSERT INTO ${SCHEMA}.copilot_business_members
+    const records = new Map();
+    let count = 0;
+    for (const item of items) {
+      if (!item || !item.businessId) continue;
+      count += 1;
+      const previous = records.get(String(item.businessId)) || {};
+      records.set(String(item.businessId), {
+        business_id: item.businessId,
+        source_plan_id: item.sourcePlanId || previous.source_plan_id || null,
+        source_coverage_id: item.sourceCoverageId || previous.source_coverage_id || null,
+        canonical_name: item.canonicalName || previous.canonical_name || null,
+        country_code: item.countryCode || previous.country_code || null,
+        city: item.city || previous.city || null,
+        website_url: item.websiteUrl || previous.website_url || null
+      });
+    }
+    if (!count) return 0;
+    await this.pool.query(
+      `INSERT INTO ${SCHEMA}.copilot_business_members
              (copilot_id, business_id, status, source_plan_id, source_coverage_id,
               canonical_name, country_code, city, website_url,
               first_seen_at, last_seen_at)
-           VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $9)
+           SELECT $1, x.business_id, 'active', x.source_plan_id, x.source_coverage_id,
+                  x.canonical_name, x.country_code, x.city, x.website_url, $3, $3
+           FROM jsonb_to_recordset($2::jsonb) AS x(
+             business_id uuid, source_plan_id uuid, source_coverage_id uuid,
+             canonical_name text, country_code text, city text, website_url text)
            ON CONFLICT (copilot_id, business_id) DO UPDATE SET
              status = 'active',
              source_plan_id = COALESCE(EXCLUDED.source_plan_id, ${SCHEMA}.copilot_business_members.source_plan_id),
@@ -1857,17 +2063,25 @@ class CopilotSchedulerRepository {
              country_code = COALESCE(EXCLUDED.country_code, ${SCHEMA}.copilot_business_members.country_code),
              city = COALESCE(EXCLUDED.city, ${SCHEMA}.copilot_business_members.city),
              website_url = COALESCE(EXCLUDED.website_url, ${SCHEMA}.copilot_business_members.website_url),
-             last_seen_at = EXCLUDED.last_seen_at`,
-          [
-            copilotId, item.businessId, item.sourcePlanId || null, item.sourceCoverageId || null,
-            item.canonicalName || null, item.countryCode || null, item.city || null,
-            item.websiteUrl || null, now
-          ]
-        );
-        count += 1;
-      }
-      return count;
-    });
+             last_seen_at = EXCLUDED.last_seen_at
+           WHERE (${SCHEMA}.copilot_business_members.status,
+                  ${SCHEMA}.copilot_business_members.source_plan_id,
+                  ${SCHEMA}.copilot_business_members.source_coverage_id,
+                  ${SCHEMA}.copilot_business_members.canonical_name,
+                  ${SCHEMA}.copilot_business_members.country_code,
+                  ${SCHEMA}.copilot_business_members.city,
+                  ${SCHEMA}.copilot_business_members.website_url)
+             IS DISTINCT FROM
+                 ('active',
+                  COALESCE(EXCLUDED.source_plan_id, ${SCHEMA}.copilot_business_members.source_plan_id),
+                  COALESCE(EXCLUDED.source_coverage_id, ${SCHEMA}.copilot_business_members.source_coverage_id),
+                  COALESCE(EXCLUDED.canonical_name, ${SCHEMA}.copilot_business_members.canonical_name),
+                  COALESCE(EXCLUDED.country_code, ${SCHEMA}.copilot_business_members.country_code),
+                  COALESCE(EXCLUDED.city, ${SCHEMA}.copilot_business_members.city),
+                  COALESCE(EXCLUDED.website_url, ${SCHEMA}.copilot_business_members.website_url))`,
+      [copilotId, JSON.stringify([...records.values()]), now]
+    );
+    return count;
   }
 
   async countBusinessMembers(copilotId) {
@@ -1912,16 +2126,38 @@ class CopilotSchedulerRepository {
 
   async upsertLeadMembers(copilotId, items, { now } = { now: new Date() }) {
     if (!Array.isArray(items) || items.length === 0) return 0;
-    return this.withTransaction(async (client) => {
-      let count = 0;
-      for (const item of items) {
-        if (!item || !item.businessId || !item.emailId) continue;
-        await client.query(
-          `INSERT INTO ${SCHEMA}.copilot_lead_members
+    const records = new Map();
+    let count = 0;
+    for (const item of items) {
+      if (!item || !item.businessId || !item.emailId) continue;
+      count += 1;
+      const key = `${item.businessId}:${item.emailId}`;
+      const previous = records.get(key) || {};
+      records.set(key, {
+        business_id: item.businessId,
+        email_id: item.emailId,
+        email: item.email || '',
+        company_name: item.companyName || previous.company_name || null,
+        website_url: item.websiteUrl || previous.website_url || null,
+        source_url: item.sourceUrl || previous.source_url || null,
+        validation_status: item.validationStatus || previous.validation_status || null,
+        association_status: item.associationStatus || previous.association_status || null,
+        quality_score: Number(item.qualityScore || 0)
+      });
+    }
+    if (!count) return 0;
+    await this.pool.query(
+      `INSERT INTO ${SCHEMA}.copilot_lead_members
              (copilot_id, business_id, email_id, email, company_name, website_url,
               source_url, validation_status, association_status, quality_score,
               is_preferred, first_seen_at, last_seen_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, $11, $11)
+           SELECT $1, x.business_id, x.email_id, x.email, x.company_name, x.website_url,
+                  x.source_url, x.validation_status, x.association_status, x.quality_score,
+                  TRUE, $3, $3
+           FROM jsonb_to_recordset($2::jsonb) AS x(
+             business_id uuid, email_id uuid, email text, company_name text,
+             website_url text, source_url text, validation_status text,
+             association_status text, quality_score double precision)
            ON CONFLICT (copilot_id, business_id, email_id) DO UPDATE SET
              email = EXCLUDED.email,
              company_name = COALESCE(EXCLUDED.company_name, ${SCHEMA}.copilot_lead_members.company_name),
@@ -1930,18 +2166,25 @@ class CopilotSchedulerRepository {
              validation_status = COALESCE(EXCLUDED.validation_status, ${SCHEMA}.copilot_lead_members.validation_status),
              association_status = COALESCE(EXCLUDED.association_status, ${SCHEMA}.copilot_lead_members.association_status),
              quality_score = EXCLUDED.quality_score,
-             last_seen_at = EXCLUDED.last_seen_at`,
-          [
-            copilotId, item.businessId, item.emailId, item.email || '',
-            item.companyName || null, item.websiteUrl || null, item.sourceUrl || null,
-            item.validationStatus || null, item.associationStatus || null,
-            Number(item.qualityScore || 0), now
-          ]
-        );
-        count += 1;
-      }
-      return count;
-    });
+             last_seen_at = EXCLUDED.last_seen_at
+           WHERE (${SCHEMA}.copilot_lead_members.email,
+                  ${SCHEMA}.copilot_lead_members.company_name,
+                  ${SCHEMA}.copilot_lead_members.website_url,
+                  ${SCHEMA}.copilot_lead_members.source_url,
+                  ${SCHEMA}.copilot_lead_members.validation_status,
+                  ${SCHEMA}.copilot_lead_members.association_status,
+                  ${SCHEMA}.copilot_lead_members.quality_score)
+             IS DISTINCT FROM
+                 (EXCLUDED.email,
+                  COALESCE(EXCLUDED.company_name, ${SCHEMA}.copilot_lead_members.company_name),
+                  COALESCE(EXCLUDED.website_url, ${SCHEMA}.copilot_lead_members.website_url),
+                  COALESCE(EXCLUDED.source_url, ${SCHEMA}.copilot_lead_members.source_url),
+                  COALESCE(EXCLUDED.validation_status, ${SCHEMA}.copilot_lead_members.validation_status),
+                  COALESCE(EXCLUDED.association_status, ${SCHEMA}.copilot_lead_members.association_status),
+                  EXCLUDED.quality_score)`,
+      [copilotId, JSON.stringify([...records.values()]), now]
+    );
+    return count;
   }
 
   async countLeadMembers(copilotId) {
@@ -1951,6 +2194,14 @@ class CopilotSchedulerRepository {
       [copilotId]
     );
     return result.rows[0].total;
+  }
+
+  async getLeadMemberRevision(copilotId) {
+    const result = await this.pool.query(
+      `SELECT revision::text AS revision FROM ${SCHEMA}.lead_member_revisions WHERE copilot_id = $1`,
+      [copilotId]
+    );
+    return result.rows[0]?.revision || '0';
   }
 
   async listLeadMembers(copilotId, { limit = 100, offset = 0, afterEmailId = null, order = null } = {}) {

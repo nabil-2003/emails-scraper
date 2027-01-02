@@ -4,13 +4,18 @@ const { randomUUID } = require('node:crypto');
 const { normalizeCountry } = require('./country');
 const { createDiscoveryEngine } = require('./discovery-engine');
 const { createCityDiscovery } = require('./city-discovery');
+const { accountKeyFor } = require('./geonames-quota');
 
 function createDiscoveryService({ repository, geonames, config, logger }) {
   const engine = createDiscoveryEngine({ repository, geonames, config, logger });
   const cityDiscovery = createCityDiscovery({ repository, geonames, config });
   const running = new Map();
+  const runningCities = new Map();
   const scheduled = new Set();
+  const scheduledCities = new Set();
   let stopping = false;
+  let quotaWakeTimer = null;
+  let quotaWakeGeneration = 0;
 
   function schedule(job) {
     if (stopping || scheduled.has(job.id) || running.has(job.id)) return;
@@ -31,6 +36,26 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
       if (!claim) return;
       await engine.run(job);
     } catch (error) {
+      if (isQuotaWait(error)) {
+        try {
+          await repository.waitJobForQuota(
+            job.id,
+            quotaWaitFor(error, config.geonamesUsername)
+          );
+          logger.info({
+            jobId: job.id,
+            countryCode: job.country_code,
+            reason: error.code,
+            period: error.quotaPeriod || error.limitingWindow,
+            providerCode: error.providerCode || undefined,
+            retryAt: error.retryAt
+          }, 'Geographic discovery paused for GeoNames quota');
+        } catch (persistenceError) {
+          logger.error({ jobId: job.id, err: persistenceError },
+            'Could not persist GeoNames quota wait');
+        }
+        return;
+      }
       try {
         await repository.failJob(job.id, error);
       } catch (persistenceError) {
@@ -46,6 +71,50 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
       }, 'Geographic discovery failed');
     } finally {
       if (claim) await claim.release();
+      void armQuotaWakeup();
+    }
+  }
+
+  function scheduleCity(job) {
+    if (stopping || scheduledCities.has(job.id) || runningCities.has(job.id)) return;
+    scheduledCities.add(job.id);
+    setImmediate(() => {
+      scheduledCities.delete(job.id);
+      if (stopping) return;
+      const promise = cityDiscovery.resumeJob(job.id)
+        .catch((error) => {
+          logger.error({
+            cityJobId: job.id,
+            code: error.code || 'CITY_DISCOVERY_ERROR',
+            providerCode: error.providerCode || undefined,
+            err: error
+          }, 'City discovery failed');
+        })
+        .finally(() => {
+          runningCities.delete(job.id);
+          void armQuotaWakeup();
+        });
+      runningCities.set(job.id, promise);
+    });
+  }
+
+  async function armQuotaWakeup() {
+    if (stopping) return;
+    const generation = ++quotaWakeGeneration;
+    try {
+      const delay = await repository.getNextQuotaWaitDelayMs();
+      if (stopping || generation !== quotaWakeGeneration) return;
+      if (quotaWakeTimer) clearTimeout(quotaWakeTimer);
+      quotaWakeTimer = null;
+      if (delay === null) return;
+      const timeout = delay <= 0 ? 5000 : Math.min(delay, 2_147_483_647);
+      quotaWakeTimer = setTimeout(() => {
+        quotaWakeTimer = null;
+        void resumePendingJobs();
+      }, timeout);
+      quotaWakeTimer.unref?.();
+    } catch (error) {
+      logger.error({ err: error }, 'Could not schedule GeoNames quota recovery');
     }
   }
 
@@ -60,6 +129,7 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
     if (!result.cached && ['queued', 'running'].includes(result.job.status)) {
       schedule(result.job);
     }
+    if (!result.cached) void armQuotaWakeup();
     return {
       jobId: result.job.id,
       countryCode,
@@ -67,14 +137,25 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
       cached: result.cached,
       cacheStatus: result.cached ? 'hit' : result.job.cache_status,
       refresh: Boolean(result.job.refresh),
-      reused: result.reused
+      reused: result.reused,
+      ...(result.job.status === 'waiting_quota' ? {
+        quotaWait: {
+          reason: result.job.quota_reason,
+          period: result.job.quota_period,
+          providerCode: result.job.quota_provider_code,
+          retryAt: result.job.quota_retry_at
+        }
+      } : {})
     };
   }
 
   async function resumePendingJobs() {
     const jobs = await repository.listResumableJobs();
+    const cityJobs = await cityDiscovery.listResumableJobs();
     for (const job of jobs) schedule(job);
-    return jobs.length;
+    for (const job of cityJobs) scheduleCity(job);
+    void armQuotaWakeup();
+    return jobs.length + cityJobs.length;
   }
 
   async function getStatus(jobId) {
@@ -132,7 +213,15 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
       reconciliation,
       error: job.error,
       startedAt: job.started_at,
-      finishedAt: job.finished_at
+      finishedAt: job.finished_at,
+      ...(job.status === 'waiting_quota' ? {
+        quotaWait: {
+          reason: job.quota_reason,
+          period: job.quota_period,
+          providerCode: job.quota_provider_code,
+          retryAt: job.quota_retry_at
+        }
+      } : {})
     };
   }
 
@@ -179,18 +268,43 @@ function createDiscoveryService({ repository, geonames, config, logger }) {
 
   async function shutdown() {
     stopping = true;
-    await Promise.all([...running.values()]);
+    quotaWakeGeneration += 1;
+    if (quotaWakeTimer) clearTimeout(quotaWakeTimer);
+    await Promise.all([...running.values(), ...runningCities.values()]);
+  }
+
+  async function discoverCity(input) {
+    const result = await cityDiscovery.discover(input);
+    void armQuotaWakeup();
+    return result;
   }
 
   return {
     discover,
-    discoverCity: cityDiscovery.discover,
+    discoverCity,
+    getCityStatus: cityDiscovery.getStatus,
     getStatus,
     getPlaces,
     getPublishedPlaces,
+    getQuotaStatus: () => geonames.getQuotaStatus(),
     getAnomalies: (jobId, limit, offset) => repository.getAnomalies(jobId, limit, offset),
     resumePendingJobs,
     shutdown
+  };
+}
+
+function isQuotaWait(error) {
+  return error?.code === 'PROVIDER_QUOTA_WAIT' ||
+    error?.code === 'PROVIDER_QUOTA_EXCEEDED';
+}
+
+function quotaWaitFor(error, username) {
+  return {
+    accountKey: accountKeyFor(username),
+    reason: error.reason || error.code,
+    period: error.quotaPeriod || error.limitingWindow || 'hourly',
+    providerCode: error.providerCode || null,
+    retryAt: error.retryAt
   };
 }
 

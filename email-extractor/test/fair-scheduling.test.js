@@ -53,6 +53,35 @@ test('released website slots rotate to a newer job under continuous older-job co
   assert.equal(slots.available, 1);
 });
 
+test('one job fills free website capacity without a fixed delay between fast claims', async () => {
+  const slots = new FairWebsiteSlots(4);
+  const controller = new AbortController();
+  const tasks = [1, 2, 3, 4];
+  let releaseWorkers;
+  const workersHeld = new Promise(resolve => { releaseWorkers = resolve; });
+  let started = 0;
+  let allStarted;
+  const ready = new Promise(resolve => { allStarted = resolve; });
+  const work = replenishWebsites({ capacity: 4,
+    acquireSlot: () => slots.acquire('fast-job', controller.signal),
+    claim: async count => tasks.splice(0, count),
+    shouldStop: () => false, idle: async () => false, onActive() {},
+    process: async () => {
+      started += 1;
+      if (started === 4) allStarted();
+      await workersHeld;
+    }
+  });
+  try {
+    await Promise.race([ready, new Promise((_, reject) => setTimeout(() => reject(new Error('capacity did not fill')), 1000))]);
+    assert.equal(slots.available, 0);
+  } finally {
+    releaseWorkers();
+    await work;
+  }
+  assert.equal(slots.available, 4);
+});
+
 test('recovered jobs release reservations when database claims return empty or throw', async () => {
   const slots = new FairWebsiteSlots(20);
   const controller = new AbortController();

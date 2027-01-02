@@ -14,7 +14,8 @@ const { EmailExtractorRepository, runMigrations } = require('../src/repository')
 const { ExtractionService } = require('../src/service');
 const { SsrfGuard } = require('../src/security');
 
-const enabled = process.env.T13_ISOLATED_DATABASE === '1' && Boolean(process.env.DATABASE_URL);
+const databaseUrl = process.env.T13_DATABASE_URL || process.env.DATABASE_URL;
+const enabled = process.env.T13_ISOLATED_DATABASE === '1' && Boolean(databaseUrl);
 const useChromium = process.env.T13_USE_CHROMIUM === '1';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -46,7 +47,7 @@ function chromiumMemoryMiB() {
 test('persisted extraction jobs recover incrementally across repeated real PostgreSQL workloads',
   { skip: !enabled, timeout: 90000 }, async () => {
     assert.equal(typeof global.gc, 'function', 'run this measurement with --expose-gc');
-    const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+    const pool = new Pool({ connectionString: databaseUrl, max: 10 });
     const server = http.createServer(async (request, response) => {
       const pathname = new URL(request.url, 'http://localhost').pathname;
       const id = Number(pathname.split('/').pop());

@@ -167,7 +167,7 @@ test('city pipeline discovers progressively through M01 -> M03 -> M05/M04 -> M06
   detail = await service.getCopilotDetail(copilot.copilotId);
   assert.equal(detail.status, 'completed');
   assert.equal(detail.completionType, 'natural');
-  assert.equal(detail.completionReason, 'scope_completed');
+  assert.equal(detail.completionReason, 'coverage_exhausted');
   assert.equal(detail.activeLease, null);
   assert.equal(detail.completion.safe, true);
   assert.equal(detail.completion.allStagesDone, true);

@@ -7,40 +7,35 @@ async function replenishWebsites({ capacity, claim, process, shouldStop, idle, o
   let failure;
   try {
     while (!shouldStop()) {
-      let slots = capacity - active.size;
-      const held = [];
-      if (acquireSlot && slots > 0) {
-        // A shared async dispatcher can have fewer total permits than the
-        // number of jobs each replenisher is allowed to run. Claim after each
-        // reservation so no job waits for its full local capacity while
-        // holding permits that other jobs need to make progress.
-        while (held.length < Math.min(slots, 1)) {
-          const release = await acquireSlot();
-          if (!release) break;
-          held.push(release);
+      // Fill available capacity one claim at a time. Each reservation is
+      // immediately tied to work, so competing jobs can take the next free
+      // permit without a job hoarding idle reservations.
+      while (!shouldStop() && active.size < capacity) {
+        const release = acquireSlot ? await acquireSlot() : null;
+        if (acquireSlot && !release) break;
+        let tasks;
+        try {
+          tasks = await claim(acquireSlot ? 1 : capacity - active.size);
+        } catch (error) {
+          release?.();
+          throw error;
         }
-        slots = held.length;
-      }
-      let tasks;
-      try {
-        tasks = slots > 0 ? await claim(slots) : [];
-      } catch (error) {
-        for (const release of held) release();
-        throw error;
-      }
-      while (held.length > tasks.length) held.pop()();
-      for (let index = 0; index < tasks.length; index += 1) {
-        const task = tasks[index];
-        const release = held[index];
-        let work;
-        work = Promise.resolve().then(() => process(task)).catch(error => { failure ||= error; })
-          .finally(() => {
-            release?.();
-            active.delete(work);
-            onActive(active.size);
-          });
-        active.add(work);
-        onActive(active.size);
+        if (!tasks.length) {
+          release?.();
+          break;
+        }
+        for (const task of tasks) {
+          let work;
+          work = Promise.resolve().then(() => process(task)).catch(error => { failure ||= error; })
+            .finally(() => {
+              release?.();
+              active.delete(work);
+              onActive(active.size);
+            });
+          active.add(work);
+          onActive(active.size);
+        }
+        if (!acquireSlot) break;
       }
       if (failure) throw failure;
       if (active.size) {

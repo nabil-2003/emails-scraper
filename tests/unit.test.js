@@ -13,6 +13,7 @@ const {
 const { loadConfig } = require('../src/config');
 const { createApp } = require('../src/app');
 const {
+  createCityDiscovery,
   normalizeCityRecord,
   normalizeBoundary,
   providerCapacity: cityProviderCapacity
@@ -26,8 +27,56 @@ const providerConfig = {
   geonamesMaxStartRow: 5000,
   geonamesRateIntervalMs: 0,
   geonamesRetryAttempts: 0,
-  geonamesRetryBaseMs: 1
+  geonamesRetryBaseMs: 1,
+  geonamesQuotaManager: {
+    admit: async () => ({ allowed: true }),
+    release: async () => {},
+    getStatus: async () => ({}),
+    recordProviderCooldown: async () => '2027-01-02T00:00:00.000Z'
+  }
 };
+
+function createQuotaWaitCityRepository() {
+  let job = {
+    id: '00000000-0000-4000-8000-000000000001',
+    country_key: 'NL',
+    city_key: 'amsterdam',
+    country_code: 'NL',
+    city_query: 'Amsterdam',
+    status: 'queued',
+    phase: 'candidates',
+    candidate_total: null,
+    candidate_next_start: 0,
+    candidate_complete: false,
+    child_total: null,
+    child_next_start: 0,
+    child_complete: false,
+    provider_request_count: 0,
+    resolved_city: null
+  };
+  return {
+    getCitySearch: async () => null,
+    createOrGetCityJob: async () => ({ job }),
+    claimCityJob: async () => ({
+      job: { ...job, status: 'running' },
+      client: {},
+      release: async () => {}
+    }),
+    getCityJob: async () => job,
+    incrementCityApiRequest: async () => { job.provider_request_count += 1; },
+    waitCityJobForQuota: async (jobId, wait) => {
+      assert.equal(jobId, job.id);
+      job = {
+        ...job,
+        status: 'waiting_quota',
+        quota_reason: wait.reason,
+        quota_period: wait.period,
+        quota_provider_code: wait.providerCode,
+        quota_retry_at: wait.retryAt
+      };
+    }
+  };
+}
 
 test('normalizes country names and alpha-2 codes dynamically', () => {
   assert.equal(normalizeCountry('NL'), 'NL');
@@ -227,8 +276,139 @@ test('retries transient provider failures and reports quota failures without ret
   );
   await assert.rejects(
     quotaClient.search({ country: 'NL' }, 0, 1000),
-    (error) => error instanceof GeoNamesError && error.code === 'PROVIDER_QUOTA_EXCEEDED'
+    (error) => error instanceof GeoNamesError &&
+      error.code === 'PROVIDER_QUOTA_EXCEEDED' &&
+      error.providerCode === 11 &&
+      error.message === 'user over daily limit'
   );
+});
+
+test('classifies documented GeoNames quota codes without retrying', async (t) => {
+  for (const [providerCode, quotaPeriod, message] of [
+    [18, 'daily', 'daily credit limit exceeded'],
+    [19, 'hourly', 'hourly credit limit exceeded'],
+    [20, 'weekly', 'weekly credit limit exceeded']
+  ]) {
+    await t.test(`provider code ${providerCode} is ${quotaPeriod} quota exhaustion`, async () => {
+      let attempts = 0;
+      const client = createGeoNamesClient({
+        ...providerConfig,
+        geonamesRetryAttempts: 3
+      }, async () => {
+        attempts += 1;
+        return new Response(JSON.stringify({
+          status: { value: providerCode, message }
+        }), { status: 200 });
+      });
+
+      await assert.rejects(
+        client.search({ country: 'NL' }, 0, 1000),
+        (error) => error instanceof GeoNamesError &&
+          error.code === 'PROVIDER_QUOTA_EXCEEDED' &&
+          error.providerCode === providerCode &&
+          error.message === message &&
+          error.quotaPeriod === quotaPeriod &&
+          error.permanent === false
+      );
+      assert.equal(attempts, 1);
+    });
+  }
+});
+
+test('M01 city API preserves GeoNames quota code, message, and period', async (t) => {
+  for (const [providerCode, quotaPeriod, message] of [
+    [18, 'daily', 'daily credit limit exceeded'],
+    [19, 'hourly', 'hourly credit limit exceeded'],
+    [20, 'weekly', 'weekly credit limit exceeded']
+  ]) {
+    await t.test(`provider code ${providerCode} is returned as ${quotaPeriod}`, async (t) => {
+      let attempts = 0;
+      const config = {
+        ...providerConfig,
+        geonamesRetryAttempts: 3
+      };
+      const geonames = createGeoNamesClient(config, async () => {
+        attempts += 1;
+        return new Response(JSON.stringify({
+          status: { value: providerCode, message }
+        }), { status: 200 });
+      });
+      const repository = createQuotaWaitCityRepository();
+      const cityDiscovery = createCityDiscovery({ repository, geonames, config });
+      const app = createApp({
+        repository,
+        service: { discoverCity: cityDiscovery.discover },
+        config: { geonamesUsername: 'test-user' },
+        logger: false
+      });
+      t.after(() => app.close());
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/discover/city',
+        payload: { city: 'Amsterdam', country: 'NL' }
+      });
+
+      assert.equal(response.statusCode, 503);
+      assert.deepEqual(response.json().quotaWait, {
+        reason: 'PROVIDER_QUOTA_EXCEEDED',
+        period: quotaPeriod,
+        providerCode,
+        retryAt: '2027-01-02T00:00:00.000Z'
+      });
+      assert.equal(response.json().status, 'waiting_quota');
+      assert.equal(attempts, 1);
+    });
+  }
+});
+
+test('M01 city API returns structured quota-wait outcome without fetching', async (t) => {
+  const retryAt = '2027-01-01T20:00:00.000Z';
+  const quotaManager = {
+    admit: async () => ({
+      allowed: false,
+      limitingWindow: 'daily',
+      retryAt,
+      serverTime: '2027-01-01T19:00:00.000Z',
+      reason: 'PROVIDER_QUOTA_WAIT',
+      quotaPeriod: 'daily',
+      hourly: { limit: 1000, consumed: 20, remaining: 980 },
+      daily: { limit: 10000, consumed: 10000, remaining: 0 }
+    }),
+    release: async () => {},
+    getStatus: async () => ({}),
+    recordProviderCooldown: async () => retryAt
+  };
+  let fetchAttempts = 0;
+  const config = { ...providerConfig, geonamesQuotaManager: quotaManager };
+  const geonames = createGeoNamesClient(config, async () => {
+    fetchAttempts += 1;
+    throw new Error('Quota denial must happen before fetch');
+  });
+  const cityDiscovery = createCityDiscovery({
+    repository: createQuotaWaitCityRepository(),
+    geonames,
+    config
+  });
+  const app = createApp({
+    repository: {},
+    service: { discoverCity: cityDiscovery.discover },
+    config: { geonamesUsername: 'test-user' },
+    logger: false
+  });
+  t.after(() => app.close());
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/discover/city',
+    payload: { city: 'Amsterdam', country: 'NL' }
+  });
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.json().status, 'waiting_quota');
+  assert.equal(response.json().quotaWait.reason, 'PROVIDER_QUOTA_WAIT');
+  assert.equal(response.json().quotaWait.period, 'daily');
+  assert.equal(response.json().quotaWait.retryAt, retryAt);
+  assert.equal(fetchAttempts, 0);
 });
 
 test('retries network errors and does not retry permanent provider errors', async () => {
@@ -256,7 +436,10 @@ test('retries network errors and does not retry permanent provider errors', asyn
   });
   await assert.rejects(
     permanentClient.search({ country: 'NL' }, 0, 1000),
-    (error) => error instanceof GeoNamesError && error.permanent
+    (error) => error instanceof GeoNamesError &&
+      error.code === 'GEONAMES_PROVIDER_ERROR' &&
+      error.providerCode === 15 &&
+      error.permanent
   );
   assert.equal(permanentAttempts, 1);
 });
@@ -266,11 +449,17 @@ test('loads requested GeoNames settings from environment', () => {
     GEONAMES_USERNAME: 'example',
     GEONAMES_BASE_URL: 'https://secure.geonames.org/',
     GEONAMES_PAGE_SIZE: '1000',
-    GEONAMES_MAX_START_ROW: '5000'
+    GEONAMES_MAX_START_ROW: '5000',
+    GEONAMES_HOURLY_CREDIT_LIMIT: '1000',
+    GEONAMES_DAILY_CREDIT_LIMIT: '10000',
+    GEONAMES_QUOTA_CLEANUP_BATCH_SIZE: '1000'
   });
   assert.equal(config.geonamesBaseUrl, 'https://secure.geonames.org');
   assert.equal(config.geonamesPageSize, 1000);
   assert.equal(config.geonamesMaxStartRow, 5000);
+  assert.equal(config.geonamesHourlyCreditLimit, 1000);
+  assert.equal(config.geonamesDailyCreditLimit, 10000);
+  assert.equal(config.geonamesQuotaCleanupBatchSize, 1000);
 });
 
 test('health endpoint reports database outage and credential state', async (t) => {

@@ -51,6 +51,245 @@ class Repository {
     return result.rows[0] || null;
   }
 
+  async createOrGetCityJob({ id, countryKey, cityKey, countryCode, cityQuery }) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const cached = await client.query(
+        `SELECT country_code, city_query, status, candidate_count,
+                provider_request_count, result, fetched_at
+         FROM city_search_cache WHERE country_key = $1 AND city_key = $2`,
+        [countryKey, cityKey]
+      );
+      if (cached.rowCount) {
+        await client.query('COMMIT');
+        return { cached: cached.rows[0] };
+      }
+      const active = await client.query(
+        `SELECT * FROM city_discovery_jobs
+         WHERE country_key = $1 AND city_key = $2
+           AND status IN ('queued', 'running', 'waiting_quota')
+         FOR UPDATE`,
+        [countryKey, cityKey]
+      );
+      if (active.rowCount) {
+        await client.query('COMMIT');
+        return { job: active.rows[0], reused: true };
+      }
+      const inserted = await client.query(
+        `INSERT INTO city_discovery_jobs
+          (id, country_key, city_key, country_code, city_query, status)
+         VALUES ($1, $2, $3, $4, $5, 'queued')
+         ON CONFLICT (country_key, city_key)
+           WHERE status IN ('queued', 'running', 'waiting_quota') DO NOTHING
+         RETURNING *`,
+        [id, countryKey, cityKey, countryCode, cityQuery]
+      );
+      if (inserted.rowCount) {
+        await client.query('COMMIT');
+        return { job: inserted.rows[0], reused: false };
+      }
+      const concurrent = await client.query(
+        `SELECT * FROM city_discovery_jobs
+         WHERE country_key = $1 AND city_key = $2
+           AND status IN ('queued', 'running', 'waiting_quota')`,
+        [countryKey, cityKey]
+      );
+      if (!concurrent.rowCount) throw new Error('Could not create city discovery job');
+      await client.query('COMMIT');
+      return { job: concurrent.rows[0], reused: true };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async claimCityJob(jobId, lockKey) {
+    const claim = await this.claimCitySearch(lockKey);
+    if (!claim) return null;
+    try {
+      const updated = await claim.client.query(
+        `UPDATE city_discovery_jobs
+         SET status = 'running', updated_at = clock_timestamp(),
+             quota_account_key = NULL, quota_reason = NULL, quota_period = NULL,
+             quota_provider_code = NULL, quota_retry_at = NULL,
+             quota_wait_started_at = NULL
+         WHERE id = $1
+           AND (
+             status IN ('queued', 'running')
+             OR (status = 'waiting_quota' AND quota_retry_at <= clock_timestamp())
+           )
+         RETURNING *`,
+        [jobId]
+      );
+      if (!updated.rowCount) {
+        await claim.release();
+        return null;
+      }
+      return { ...claim, job: updated.rows[0] };
+    } catch (error) {
+      await claim.release();
+      throw error;
+    }
+  }
+
+  async listResumableCityJobs() {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM city_discovery_jobs
+       WHERE status = 'queued'
+          OR (status = 'waiting_quota' AND quota_retry_at <= clock_timestamp())
+       ORDER BY created_at`
+    );
+    return rows;
+  }
+
+  async waitCityJobForQuota(jobId, wait) {
+    const result = await this.pool.query(
+      `UPDATE city_discovery_jobs
+       SET status = 'waiting_quota',
+           quota_account_key = $2, quota_reason = $3, quota_period = $4,
+           quota_provider_code = $5, quota_retry_at = $6,
+           quota_wait_started_at = clock_timestamp(),
+           updated_at = clock_timestamp(), finished_at = NULL, error = NULL
+       WHERE id = $1 AND status = 'running'`,
+      [
+        jobId,
+        wait.accountKey,
+        wait.reason,
+        wait.period,
+        wait.providerCode,
+        wait.retryAt
+      ]
+    );
+    if (!result.rowCount) throw new Error(`Cannot place inactive city job ${jobId} into quota wait`);
+  }
+
+  async failCityJob(jobId, error) {
+    await this.pool.query(
+      `UPDATE city_discovery_jobs SET status = 'failed', phase = 'failed',
+       error = $2, finished_at = clock_timestamp(), updated_at = clock_timestamp()
+       WHERE id = $1`,
+      [jobId, error.message || String(error)]
+    );
+  }
+
+  async getCityJob(jobId) {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM city_discovery_jobs WHERE id = $1',
+      [jobId]
+    );
+    return rows[0] || null;
+  }
+
+  async incrementCityApiRequest(jobId) {
+    await this.pool.query(
+      `UPDATE city_discovery_jobs
+       SET provider_request_count = provider_request_count + 1,
+           updated_at = clock_timestamp()
+       WHERE id = $1`,
+      [jobId]
+    );
+  }
+
+  async getCityPages(jobId, phase) {
+    const { rows } = await this.pool.query(
+      `SELECT start_row, reported_total, records FROM city_discovery_pages
+       WHERE city_job_id = $1 AND phase = $2 ORDER BY start_row`,
+      [jobId, phase]
+    );
+    return rows;
+  }
+
+  async saveCityPage(jobId, phase, startRow, total, records, nextStartRow, complete) {
+    const client = await this.pool.connect();
+    const totalColumn = phase === 'candidates' ? 'candidate_total' : 'child_total';
+    const cursorColumn = phase === 'candidates' ? 'candidate_next_start' : 'child_next_start';
+    const completeColumn = phase === 'candidates' ? 'candidate_complete' : 'child_complete';
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO city_discovery_pages
+          (city_job_id, phase, start_row, reported_total, records)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (city_job_id, phase, start_row) DO NOTHING`,
+        [jobId, phase, startRow, total, JSON.stringify(records)]
+      );
+      await client.query(
+        `UPDATE city_discovery_jobs SET ${totalColumn} = $2,
+           ${cursorColumn} = $3, ${completeColumn} = $4,
+           updated_at = clock_timestamp()
+         WHERE id = $1`,
+        [jobId, total, nextStartRow, complete]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async setCityPhase(jobId, phase, resolvedCity = null) {
+    await this.pool.query(
+      `UPDATE city_discovery_jobs SET phase = $2,
+       resolved_city = COALESCE($3::jsonb, resolved_city),
+       updated_at = clock_timestamp() WHERE id = $1`,
+      [jobId, phase, resolvedCity ? JSON.stringify(resolvedCity) : null]
+    );
+  }
+
+  async getNextQuotaWaitDelayMs() {
+    const { rows } = await this.pool.query(
+      `SELECT EXTRACT(EPOCH FROM (MIN(retry_at) - clock_timestamp())) * 1000 AS delay_ms
+       FROM (
+         SELECT quota_retry_at AS retry_at FROM discovery_jobs
+         WHERE status = 'waiting_quota'
+         UNION ALL
+         SELECT quota_retry_at AS retry_at FROM city_discovery_jobs
+         WHERE status = 'waiting_quota'
+       ) AS quota_waits`
+    );
+    return rows[0].delay_ms === null ? null : Math.max(0, Number(rows[0].delay_ms));
+  }
+
+  async markInterruptedCityJobs() {
+    const { rows } = await this.pool.query(
+      `SELECT id, country_key, city_key FROM city_discovery_jobs WHERE status = 'running'`
+    );
+    let recovered = 0;
+    for (const job of rows) {
+      const lockKey = `${job.country_key}:${job.city_key}`;
+      const client = await this.pool.connect();
+      let acquired = false;
+      try {
+        const lock = await client.query(
+          'SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired',
+          [`city:${lockKey}`]
+        );
+        acquired = lock.rows[0].acquired;
+        if (!acquired) continue;
+        const updated = await client.query(
+          `UPDATE city_discovery_jobs SET status = 'queued',
+           updated_at = clock_timestamp() WHERE id = $1 AND status = 'running'`,
+          [job.id]
+        );
+        recovered += updated.rowCount;
+      } finally {
+        if (acquired) {
+          await client.query(
+            'SELECT pg_advisory_unlock(hashtextextended($1, 0))',
+            [`city:${lockKey}`]
+          );
+        }
+        client.release();
+      }
+    }
+    return recovered;
+  }
+
   async saveCitySearch({
     countryKey,
     cityKey,
@@ -59,7 +298,8 @@ class Repository {
     result,
     cityRecord,
     neighborhoodRecords,
-    providerRequestCount
+    providerRequestCount,
+    cityJobId = null
   }, client = this.pool) {
     await client.query('BEGIN');
     try {
@@ -196,6 +436,15 @@ class Repository {
           JSON.stringify(result)
         ]
       );
+      if (cityJobId) {
+        await client.query(
+          `UPDATE city_discovery_jobs
+           SET status = 'complete', phase = 'complete', result = $2,
+               finished_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE id = $1`,
+          [cityJobId, JSON.stringify(result)]
+        );
+      }
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -215,7 +464,7 @@ class Repository {
       );
       const active = await client.query(
         `SELECT * FROM discovery_jobs
-         WHERE country_code = $1 AND status IN ('queued', 'running')
+         WHERE country_code = $1 AND status IN ('queued', 'running', 'waiting_quota')
          FOR UPDATE`,
         [countryCode]
       );
@@ -246,7 +495,8 @@ class Repository {
         `INSERT INTO discovery_jobs
           (id, country_code, status, phase, refresh, cache_status)
          VALUES ($1, $2, 'queued', 'queued', $3, $4)
-         ON CONFLICT (country_code) WHERE status IN ('queued', 'running') DO NOTHING
+         ON CONFLICT (country_code)
+           WHERE status IN ('queued', 'running', 'waiting_quota') DO NOTHING
          RETURNING *`,
         [id, countryCode, refresh, cacheAccepted ? 'stale-while-refreshing' : 'miss']
       );
@@ -256,7 +506,7 @@ class Repository {
       }
       const concurrent = await client.query(
         `SELECT * FROM discovery_jobs
-         WHERE country_code = $1 AND status IN ('queued', 'running')`,
+         WHERE country_code = $1 AND status IN ('queued', 'running', 'waiting_quota')`,
         [countryCode]
       );
       if (!concurrent.rowCount) throw new Error(`Could not create discovery job for ${countryCode}`);
@@ -298,7 +548,9 @@ class Repository {
 
   async listResumableJobs() {
     const result = await this.pool.query(
-      `SELECT * FROM discovery_jobs WHERE status IN ('queued', 'running')
+      `SELECT * FROM discovery_jobs
+       WHERE status IN ('queued', 'running')
+          OR (status = 'waiting_quota' AND quota_retry_at <= clock_timestamp())
        ORDER BY created_at`
     );
     return result.rows;
@@ -318,9 +570,17 @@ class Repository {
       }
       lockAcquired = true;
       const result = await client.query(
-        `UPDATE discovery_jobs SET status = 'running', phase = 'starting',
-           started_at = COALESCE(started_at, NOW()), heartbeat_at = NOW()
-         WHERE id = $1 AND status IN ('queued', 'running')`,
+        `UPDATE discovery_jobs SET status = 'running',
+           started_at = COALESCE(started_at, clock_timestamp()),
+           heartbeat_at = clock_timestamp(),
+           quota_account_key = NULL, quota_reason = NULL, quota_period = NULL,
+           quota_provider_code = NULL, quota_retry_at = NULL,
+           quota_wait_started_at = NULL
+         WHERE id = $1
+           AND (
+             status IN ('queued', 'running')
+             OR (status = 'waiting_quota' AND quota_retry_at <= clock_timestamp())
+           )`,
         [jobId]
       );
       if (!result.rowCount) {
@@ -362,6 +622,48 @@ class Repository {
     );
   }
 
+  async waitJobForQuota(jobId, wait) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updated = await client.query(
+        `UPDATE discovery_jobs
+         SET status = 'waiting_quota',
+             quota_account_key = $2,
+             quota_reason = $3,
+             quota_period = $4,
+             quota_provider_code = $5,
+             quota_retry_at = $6,
+             quota_wait_started_at = clock_timestamp(),
+             finished_at = NULL,
+             error = NULL,
+             heartbeat_at = clock_timestamp()
+         WHERE id = $1 AND status = 'running'`,
+        [
+          jobId,
+          wait.accountKey,
+          wait.reason,
+          wait.period,
+          wait.providerCode,
+          wait.retryAt
+        ]
+      );
+      if (!updated.rowCount) throw new Error(`Cannot place inactive discovery job ${jobId} into quota wait`);
+      await client.query(
+        `UPDATE discovery_partitions
+         SET status = 'pending', updated_at = clock_timestamp()
+         WHERE discovery_job_id = $1 AND status = 'running'`,
+        [jobId]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async incrementApiRequest(jobId) {
     await this.pool.query(
       `UPDATE discovery_jobs SET api_request_count = api_request_count + 1,
@@ -370,26 +672,52 @@ class Repository {
     );
   }
 
-  async saveCountryInfo(countryCode, info) {
-    await this.pool.query(
-      `UPDATE countries SET country_name = $2, north = $3, south = $4, east = $5,
-       west = $6, updated_at = NOW() WHERE country_code = $1`,
-      [
-        countryCode,
-        info.countryName,
-        numberOrNull(info.north),
-        numberOrNull(info.south),
-        numberOrNull(info.east),
-        numberOrNull(info.west)
-      ]
-    );
+  async saveCountryInfo(jobId, countryCode, info) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE countries SET country_name = $2, north = $3, south = $4, east = $5,
+         west = $6, updated_at = clock_timestamp() WHERE country_code = $1`,
+        [
+          countryCode,
+          info.countryName,
+          numberOrNull(info.north),
+          numberOrNull(info.south),
+          numberOrNull(info.east),
+          numberOrNull(info.west)
+        ]
+      );
+      await client.query(
+        `UPDATE discovery_jobs SET phase = 'country_count', heartbeat_at = clock_timestamp()
+         WHERE id = $1`,
+        [jobId]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async setProviderTotal(jobId, total) {
     await this.pool.query(
-      'UPDATE discovery_jobs SET provider_reported_total = $2 WHERE id = $1',
+      `UPDATE discovery_jobs SET provider_reported_total = $2,
+       phase = 'administrative_discovery', heartbeat_at = clock_timestamp()
+       WHERE id = $1`,
       [jobId, total]
     );
+  }
+
+  async getCountryInfo(countryCode) {
+    const { rows } = await this.pool.query(
+      `SELECT country_name AS "countryName", north, south, east, west
+       FROM countries WHERE country_code = $1`,
+      [countryCode]
+    );
+    return rows[0] || null;
   }
 
   async ensurePartition({ jobId, key, parentKey, type, query }) {
@@ -433,11 +761,53 @@ class Repository {
     );
   }
 
-  async saveAdministrativeRegions(jobId, countryCode, regions) {
+  async getAdministrativeCursor(jobId, cursorKey) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM discovery_admin_cursors
+       WHERE discovery_job_id = $1 AND cursor_key = $2`,
+      [jobId, cursorKey]
+    );
+    return rows[0] || null;
+  }
+
+  async getAdministrativeRegions(jobId, cursorKey) {
+    const { rows } = await this.pool.query(
+      `SELECT country_code, geoname_id, admin_level, admin_code, parent_codes,
+              name, country_name, page_start_row, page_item_index
+       FROM administrative_regions
+       WHERE discovery_job_id = $1 AND pagination_key = $2
+       ORDER BY page_start_row, page_item_index`,
+      [jobId, cursorKey]
+    );
+    return rows.map((row) => ({
+      geonameId: Number(row.geoname_id),
+      countryCode: row.country_code.trim(),
+      countryName: row.country_name,
+      name: row.name,
+      fcl: 'A',
+      fcode: `ADM${row.admin_level}`,
+      ...(row.parent_codes || {}),
+      [`adminCode${row.admin_level}`]: row.admin_code
+    }));
+  }
+
+  async saveAdministrativePage({
+    jobId,
+    countryCode,
+    cursorKey,
+    query,
+    startRow,
+    total,
+    regions,
+    anomalies,
+    nextStartRow,
+    complete
+  }) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      for (const region of regions) {
+      for (let index = 0; index < regions.length; index += 1) {
+        const region = regions[index];
         const level = Number(region.fcode?.slice(3));
         if (!Number.isSafeInteger(Number(region.geonameId)) ||
             Number(region.geonameId) <= 0 ||
@@ -448,25 +818,53 @@ class Repository {
         await client.query(
           `INSERT INTO administrative_regions
             (country_code, discovery_job_id, geoname_id, admin_level, admin_code,
-             parent_codes, name, country_name)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             parent_codes, name, country_name, pagination_key, page_start_row,
+             page_item_index)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (discovery_job_id, geoname_id) DO NOTHING`,
           [
             countryCode,
             jobId,
             Number(region.geonameId),
-            Number(region.fcode.slice(3)),
-            region[`adminCode${region.fcode.slice(3)}`] || null,
+            level,
+            region[`adminCode${level}`] || null,
             JSON.stringify(Object.fromEntries(
               [1, 2, 3, 4]
-                .filter((level) => region[`adminCode${level}`])
-                .map((level) => [`adminCode${level}`, region[`adminCode${level}`]])
+                .filter((codeLevel) => region[`adminCode${codeLevel}`])
+                .map((codeLevel) => [`adminCode${codeLevel}`, region[`adminCode${codeLevel}`]])
             )),
             region.name,
-            region.countryName || null
+            region.countryName || null,
+            cursorKey,
+            startRow,
+            index
           ]
         );
       }
+      for (const anomaly of anomalies) {
+        await client.query(
+          `INSERT INTO discovery_anomalies
+            (discovery_job_id, anomaly_type, details)
+           VALUES ($1, $2, $3)`,
+          [jobId, anomaly.type, JSON.stringify(anomaly.details)]
+        );
+      }
+      await client.query(
+        `INSERT INTO discovery_admin_cursors
+          (discovery_job_id, cursor_key, query, reported_count, next_start_row,
+           complete, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+         ON CONFLICT (discovery_job_id, cursor_key) DO UPDATE SET
+           reported_count = EXCLUDED.reported_count,
+           next_start_row = EXCLUDED.next_start_row,
+           complete = EXCLUDED.complete,
+           updated_at = EXCLUDED.updated_at`,
+        [jobId, cursorKey, JSON.stringify(query), total, nextStartRow, complete]
+      );
+      await client.query(
+        'UPDATE discovery_jobs SET heartbeat_at = clock_timestamp() WHERE id = $1',
+        [jobId]
+      );
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -690,8 +1088,8 @@ class Repository {
         acquired = lock.rows[0].acquired;
         if (!acquired) continue;
         const changed = await client.query(
-          `UPDATE discovery_jobs SET status = 'queued', phase = 'resuming',
-           heartbeat_at = NOW() WHERE id = $1 AND status = 'running'`,
+          `UPDATE discovery_jobs SET status = 'queued',
+           heartbeat_at = clock_timestamp() WHERE id = $1 AND status = 'running'`,
           [job.id]
         );
         if (changed.rowCount) {

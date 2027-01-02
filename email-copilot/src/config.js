@@ -42,6 +42,10 @@ function loadConfig(env = process.env) {
     leadPagesPerTick: integerEnv(env, 'EMAIL_COPILOT_LEAD_PAGES_PER_TICK', 20, 1, 1000),
     retryBaseMs: integerEnv(env, 'EMAIL_COPILOT_RETRY_BASE_MS', 5000, 100, 3600000),
     retryMaxDelayMs: integerEnv(env, 'EMAIL_COPILOT_RETRY_MAX_DELAY_MS', 300000, 1000, 86400000),
+    cleanupIntervalMs: integerEnv(env, 'EMAIL_COPILOT_CLEANUP_INTERVAL_MS', 300000, 1000, 86400000),
+    cleanupBatchSize: integerEnv(env, 'EMAIL_COPILOT_CLEANUP_BATCH_SIZE', 500, 1, 10000),
+    cleanupBatchesPerRun: integerEnv(env, 'EMAIL_COPILOT_CLEANUP_BATCHES_PER_RUN', 10, 1, 1000),
+    cleanupDryRun: booleanEnv(env, 'EMAIL_COPILOT_CLEANUP_DRY_RUN', false),
     schedulerUrl: (env.COPILOT_SCHEDULER_URL || 'http://copilot-scheduler:3008').replace(/\/+$/, ''),
     extractorUrl: (env.EMAIL_EXTRACTOR_URL || 'http://email-extractor:3007').replace(/\/+$/, ''),
     includeSocial: env.EXTRACTOR_INCLUDE_SOCIAL === undefined || env.EXTRACTOR_INCLUDE_SOCIAL === ''

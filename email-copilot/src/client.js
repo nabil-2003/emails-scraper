@@ -107,6 +107,14 @@ function createSchedulerClient({ config, fetchImpl }) {
       if (afterEmailId) query.set('afterEmailId', afterEmailId);
       return http.request('GET', `${root}/copilots/${encodeURIComponent(copilotId)}/leads?${query}`);
     },
+    async getLeadRevision(copilotId) {
+      try {
+        return await http.request('GET', `${root}/copilots/${encodeURIComponent(copilotId)}/leads/revision`);
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
+      }
+    },
     async pauseCopilot(copilotId) {
       try {
         return await http.request('POST', `${root}/copilots/${encodeURIComponent(copilotId)}/pause`, { accepted: [200, 202] });

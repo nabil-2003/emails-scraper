@@ -4,7 +4,12 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Pool } = require('pg');
 const { CopilotSchedulerRepository, runMigrations } = require('../src/repository');
-const { createTestService, createFixedClock } = require('./helpers');
+const {
+  createTestService,
+  createFixedClock,
+  testConfig,
+  cleanupPostgresTestFixtures
+} = require('./helpers');
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -45,18 +50,35 @@ test('real PostgreSQL quota claim fences concurrent admission and preserves coop
 }, async (t) => {
   const pool = new Pool({ connectionString: databaseUrl, max: 8 });
   const readerPool = new Pool({ connectionString: databaseUrl, max: 2 });
-  t.after(async () => {
-    await readerPool.end();
-    await pool.end();
-  });
-  await runMigrations(pool);
   const repository = new CopilotSchedulerRepository(pool);
   const persisted = new CopilotSchedulerRepository(readerPool);
-  const clock = createFixedClock('2026-01-01T00:00:00.000Z');
-  const c = createTestService({ clock, repository, messaging: null });
+  const clock = createFixedClock(new Date());
+  const c = createTestService({
+    clock,
+    repository,
+    messaging: null,
+    config: testConfig({ ownerId: 'r01-6-quota-claim' })
+  });
+  const copilotIds = new Set();
+  t.after(async () => {
+    try {
+      await cleanupPostgresTestFixtures({
+        repository,
+        copilotIds,
+        ownerIds: ['r01-6-quota-claim'],
+        now: clock.now()
+      });
+    } finally {
+      await Promise.all([readerPool.end(), pool.end()]);
+    }
+  });
+  await runMigrations(pool);
+  await pool.query(`DELETE FROM copilot_scheduler.scheduler_leader
+    WHERE name = 'copilot-scheduler'`);
   const queued = await c.service.registerCopilot({
     country: 'MA', city: 'Casablanca', keyword: 'dentist'
   });
+  copilotIds.add(queued.copilotId);
 
   const blocker = await pool.connect();
   let lockOpen = false;
@@ -91,6 +113,7 @@ test('real PostgreSQL quota claim fences concurrent admission and preserves coop
   const active = await c.service.registerCopilot({
     country: 'FR', city: 'Paris', keyword: 'dentist'
   });
+  copilotIds.add(active.copilotId);
   await c.service.scheduler.tick(clock.now());
   const owned = await persisted.getActiveLeaseForCopilot(active.copilotId);
   assert.equal(owned.state, 'active');
@@ -105,6 +128,7 @@ test('real PostgreSQL quota claim fences concurrent admission and preserves coop
   const next = await c.service.registerCopilot({
     country: 'ES', city: 'Madrid', keyword: 'dentist'
   });
+  copilotIds.add(next.copilotId);
   const requested = await c.service.completeCopilot(active.copilotId, { reason: 'quota_reached' });
   assert.equal(requested.status, 'pausing');
   assert.equal((await persisted.getLease(owned.leaseId)).state, 'releasing');

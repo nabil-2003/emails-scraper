@@ -1,6 +1,11 @@
 'use strict';
 
-const { GeoNamesError } = require('./geonames');
+const { GeoNamesError, GeoNamesQuotaWaitError } = require('./geonames');
+
+function isQuotaInterruption(error) {
+  return error instanceof GeoNamesQuotaWaitError ||
+    error?.code === 'PROVIDER_QUOTA_EXCEEDED';
+}
 
 function providerCapacity(config) {
   return config.geonamesPageSize *
@@ -153,30 +158,39 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
     if (partition.status === 'expanded') {
       return onOversized(Number(partition.reported_count || 0));
     }
-    let firstPage;
     try {
-      firstPage = await providerSearch(job.id, query, 0, config.geonamesPageSize);
-      await repository.setPartitionCount(job.id, key, firstPage.totalResultsCount);
-      const count = firstPage.totalResultsCount;
+      let count = partition.reported_count === null
+        ? null
+        : Number(partition.reported_count);
+      let startRow = Number(partition.next_start_row);
+      let firstPage = null;
+      if (count === null) {
+        firstPage = await providerSearch(job.id, query, 0, config.geonamesPageSize);
+        count = firstPage.totalResultsCount;
+        await repository.setPartitionCount(job.id, key, count);
+      }
       if (count > capacity) {
         await repository.setPartitionStatus(job.id, key, 'expanded');
         return onOversized(count);
       }
-      if (firstPage.places.length > count) {
-        throw new GeoNamesError(`GeoNames returned more records than its count for ${key}`);
-      }
-
-      const current = await repository.getPartition(job.id, key);
-      let startRow = Number(current.next_start_row);
-      if (startRow === 0 && firstPage.places.length) {
-        await storePage(job, key, 0, firstPage.places);
-        startRow = firstPage.places.length;
-      }
-      if (firstPage.places.length > config.geonamesPageSize) {
-        throw new GeoNamesError(`GeoNames exceeded maxRows for partition ${key}`);
-      }
-      if (count > 0 && firstPage.places.length === 0 && startRow === 0) {
-        throw new GeoNamesError(`GeoNames returned an empty first page for ${key}`);
+      if (startRow === 0 && count > 0) {
+        const page = firstPage || await providerSearch(
+          job.id,
+          query,
+          0,
+          config.geonamesPageSize
+        );
+        if (page.totalResultsCount !== count || page.places.length > count) {
+          throw new GeoNamesError(`GeoNames returned an inconsistent first page for ${key}`);
+        }
+        if (page.places.length > config.geonamesPageSize) {
+          throw new GeoNamesError(`GeoNames exceeded maxRows for partition ${key}`);
+        }
+        if (!page.places.length) {
+          throw new GeoNamesError(`GeoNames returned an empty first page for ${key}`);
+        }
+        await storePage(job, key, 0, page.places);
+        startRow = page.places.length;
       }
 
       while (startRow < count) {
@@ -185,14 +199,12 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
             `Partition ${key} exceeds GeoNames startRow ceiling and must be subdivided`
           );
         }
-        const page = startRow === 0
-          ? firstPage
-          : await providerSearch(
-            job.id,
-            query,
-            startRow,
-            Math.min(config.geonamesPageSize, count - startRow)
-          );
+        const page = await providerSearch(
+          job.id,
+          query,
+          startRow,
+          Math.min(config.geonamesPageSize, count - startRow)
+        );
         if (page.totalResultsCount !== count) {
           throw new GeoNamesError(
             `GeoNames result count changed for ${key} (${count} to ${page.totalResultsCount})`
@@ -203,9 +215,7 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
             `GeoNames pagination stalled or exceeded the reported count for ${key} at ${startRow}`
           );
         }
-        if (startRow !== 0 || Number(current.next_start_row) !== 0) {
-          await storePage(job, key, startRow, page.places);
-        }
+        await storePage(job, key, startRow, page.places);
         const next = startRow + page.places.length;
         if (next <= startRow) throw new GeoNamesError(`Pagination made no progress for ${key}`);
         startRow = next;
@@ -213,7 +223,9 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
       await repository.setPartitionStatus(job.id, key, 'complete');
       return { status: 'complete', count };
     } catch (error) {
-      await repository.setPartitionStatus(job.id, key, 'failed', error.message);
+      if (!isQuotaInterruption(error)) {
+        await repository.setPartitionStatus(job.id, key, 'failed', error.message);
+      }
       throw error;
     }
   }
@@ -225,9 +237,15 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
       featureCode: `ADM${level}`,
       ...parentFilters
     };
-    const regions = [];
-    let startRow = 0;
-    let total = null;
+    const cursorKey = `ADM${level}:${JSON.stringify(parentFilters, Object.keys(parentFilters).sort())}`;
+    const savedCursor = await repository.getAdministrativeCursor(job.id, cursorKey);
+    if (savedCursor?.complete) {
+      return repository.getAdministrativeRegions(job.id, cursorKey);
+    }
+    let startRow = Number(savedCursor?.next_start_row || 0);
+    let total = savedCursor?.reported_count === null || !savedCursor
+      ? null
+      : Number(savedCursor.reported_count);
     while (total === null || startRow < total) {
       if (startRow > config.geonamesMaxStartRow) {
         await repository.recordAnomaly(job.id, 'admin_region_pagination_limit', {
@@ -239,34 +257,63 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
         return [];
       }
       const page = await providerSearch(job.id, query, startRow, config.geonamesPageSize);
-      if (total === null) total = page.totalResultsCount;
-      if (total !== page.totalResultsCount) {
+      if (total === null) {
+        total = page.totalResultsCount;
+      } else if (total !== page.totalResultsCount) {
         throw new GeoNamesError(`Administrative result count changed at ADM${level}`);
       }
+      const validRegions = [];
+      const anomalies = [];
       for (const region of page.places) {
         if (region.countryCode !== job.country_code) {
-          await repository.recordAnomaly(job.id, 'foreign_admin_region', {
+          anomalies.push({ type: 'foreign_admin_region', details: {
             requestedCountry: job.country_code,
             record: region
-          });
+          } });
           continue;
         }
         if (region.fcl !== 'A' || region.fcode !== `ADM${level}`) {
-          await repository.recordAnomaly(job.id, 'invalid_admin_region', {
+          anomalies.push({ type: 'invalid_admin_region', details: {
             expectedFeatureCode: `ADM${level}`,
             record: region
-          });
+          } });
           continue;
         }
-        regions.push(region);
+        validRegions.push(region);
       }
       if (!page.places.length && startRow < total) {
         throw new GeoNamesError(`Empty administrative page at ADM${level}, row ${startRow}`);
       }
-      startRow += page.places.length;
+      const nextStartRow = startRow + page.places.length;
+      await repository.saveAdministrativePage({
+        jobId: job.id,
+        countryCode: job.country_code,
+        cursorKey,
+        query,
+        startRow,
+        total,
+        regions: validRegions,
+        anomalies,
+        nextStartRow,
+        complete: nextStartRow >= total
+      });
+      startRow = nextStartRow;
     }
-    await repository.saveAdministrativeRegions(job.id, job.country_code, regions);
-    return regions;
+    if (total === null) {
+      await repository.saveAdministrativePage({
+        jobId: job.id,
+        countryCode: job.country_code,
+        cursorKey,
+        query,
+        startRow,
+        total: 0,
+        regions: [],
+        anomalies: [],
+        nextStartRow: startRow,
+        complete: true
+      });
+    }
+    return repository.getAdministrativeRegions(job.id, cursorKey);
   }
 
   async function processAdministrativeRegions(job, regions, level, parentKey = null) {
@@ -379,53 +426,74 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
   }
 
   async function run(job) {
-    await repository.setPhase(job.id, 'country_metadata');
-    const info = await geonames.countryInfo(job.country_code, {
-      onRequest: () => repository.incrementApiRequest(job.id)
-    });
-    await repository.saveCountryInfo(job.country_code, info);
-    await repository.setPhase(job.id, 'country_count');
-    const countryQuery = { country: job.country_code, featureClass: 'P' };
-    const countryPage = await providerSearch(job.id, countryQuery, 0, config.geonamesPageSize);
-    const reportedTotal = countryPage.totalResultsCount;
-    await repository.setProviderTotal(job.id, reportedTotal);
+    let checkpoint = await repository.getJob(job.id);
+    let phase = checkpoint.phase;
+    if (['queued', 'starting', 'resuming', 'country_metadata'].includes(phase)) {
+      if (checkpoint.provider_reported_total !== null) {
+        await repository.setPhase(job.id, 'administrative_discovery');
+        phase = 'administrative_discovery';
+      } else {
+        await repository.setPhase(job.id, 'country_metadata');
+        const info = await geonames.countryInfo(job.country_code, {
+          onRequest: () => repository.incrementApiRequest(job.id)
+        });
+        await repository.saveCountryInfo(job.id, job.country_code, info);
+        phase = 'country_count';
+      }
+    }
+    if (phase === 'country_count') {
+      const countryQuery = { country: job.country_code, featureClass: 'P' };
+      const countryPage = await providerSearch(job.id, countryQuery, 0, config.geonamesPageSize);
+      await repository.setProviderTotal(job.id, countryPage.totalResultsCount);
+      phase = 'administrative_discovery';
+    }
+    checkpoint = await repository.getJob(job.id);
+    const reportedTotal = Number(checkpoint.provider_reported_total);
+    const info = await repository.getCountryInfo(job.country_code);
+    if (!info) throw new Error(`Missing persisted GeoNames metadata for ${job.country_code}`);
 
-    await repository.setPhase(job.id, 'administrative_discovery');
-    const regions = await fetchAdministrativeRegions(job, 1);
     let unresolved = false;
-    if (regions.length) {
-      const result = await processAdministrativeRegions(job, regions, 1);
-      unresolved = result.unresolved;
+    let spatialUnresolved = false;
+
+    if (phase === 'administrative_discovery') {
+      const regions = await fetchAdministrativeRegions(job, 1);
+      if (regions.length) {
+        const result = await processAdministrativeRegions(job, regions, 1);
+        unresolved = result.unresolved;
+      }
+
+      const rootCodeZeroQuery = {
+        country: job.country_code,
+        featureClass: 'P',
+        adminCode1: '00'
+      };
+      const rootCodeZeroKey = partitionKey('administrative', rootCodeZeroQuery);
+      const codeZero = await readPartition(job, {
+        key: rootCodeZeroKey,
+        type: 'administrative',
+        query: rootCodeZeroQuery,
+        onOversized: async (count) => {
+          unresolved = true;
+          await repository.setPartitionStatus(job.id, rootCodeZeroKey, 'unresolved',
+            'Unassigned administrative locations exceed provider pagination capacity');
+          await repository.recordAnomaly(job.id, 'unassigned_admin_partition_oversized', {
+            reportedCount: count
+          }, rootCodeZeroKey);
+          return { status: 'unresolved', count };
+        }
+      });
+      unresolved ||= codeZero.status === 'unresolved';
+
+      const valid = Number((await repository.getJob(job.id)).valid_locations);
+      if (unresolved || valid !== reportedTotal) {
+        await repository.setPhase(job.id, 'spatial_reconciliation');
+        phase = 'spatial_reconciliation';
+      } else {
+        phase = 'reconciliation';
+      }
     }
 
-    const rootCodeZeroQuery = {
-      country: job.country_code,
-      featureClass: 'P',
-      adminCode1: '00'
-    };
-    const rootCodeZeroKey = partitionKey('administrative', rootCodeZeroQuery);
-    const codeZero = await readPartition(job, {
-      key: rootCodeZeroKey,
-      type: 'administrative',
-      query: rootCodeZeroQuery,
-      onOversized: async (count) => {
-        unresolved = true;
-        await repository.setPartitionStatus(job.id, rootCodeZeroKey, 'unresolved',
-          'Unassigned administrative locations exceed provider pagination capacity');
-        await repository.recordAnomaly(job.id, 'unassigned_admin_partition_oversized', {
-          reportedCount: count
-        }, rootCodeZeroKey);
-        return { status: 'unresolved', count };
-      }
-    });
-    unresolved ||= codeZero.status === 'unresolved';
-
-    let summary = await repository.partitionSummary(job.id);
-    const valid = Number((await repository.getJob(job.id)).valid_locations);
-    const needsSpatial = unresolved || valid !== Number(reportedTotal);
-    let spatialUnresolved = false;
-    if (needsSpatial) {
-      await repository.setPhase(job.id, 'spatial_reconciliation');
+    if (phase === 'spatial_reconciliation') {
       const bounds = countryBounds(info);
       if (!bounds.length) {
         spatialUnresolved = true;
@@ -442,7 +510,7 @@ function createDiscoveryEngine({ repository, geonames, config, logger }) {
       }
     }
 
-    summary = await repository.partitionSummary(job.id);
+    const summary = await repository.partitionSummary(job.id);
     const validLocations = Number((await repository.getJob(job.id)).valid_locations);
     const foreign = Number(summary.foreign_records);
     const invalid = Number(summary.invalid_records);

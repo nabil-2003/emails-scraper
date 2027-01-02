@@ -9,20 +9,59 @@ class GeoNamesError extends Error {
     this.providerCode = options.providerCode || null;
     this.httpStatus = options.httpStatus || null;
     this.permanent = Boolean(options.permanent);
+    this.quotaPeriod = options.quotaPeriod || null;
+    this.retryAt = options.retryAt || null;
     this.code = options.quota
       ? 'PROVIDER_QUOTA_EXCEEDED'
       : 'GEONAMES_PROVIDER_ERROR';
   }
 }
 
+class GeoNamesQuotaWaitError extends Error {
+  constructor(admission) {
+    super(
+      `GeoNames ${admission.limitingWindow} credit budget is exhausted until ${admission.retryAt}`
+    );
+    this.name = 'GeoNamesQuotaWaitError';
+    this.code = 'PROVIDER_QUOTA_WAIT';
+    this.limitingWindow = admission.limitingWindow;
+    this.retryAt = admission.retryAt;
+    this.serverTime = admission.serverTime;
+    this.reason = admission.reason || 'PROVIDER_QUOTA_WAIT';
+    this.quotaPeriod = admission.quotaPeriod || admission.limitingWindow;
+    this.providerCode = admission.providerCode || null;
+    this.hourly = admission.hourly;
+    this.daily = admission.daily;
+  }
+}
+
 function isQuotaFailure(message, providerCode, httpStatus) {
   return httpStatus === 429 ||
-    [11, 12, 13, 14, 18].includes(Number(providerCode)) ||
+    [11, 12, 13, 14, 18, 19, 20].includes(Number(providerCode)) ||
     /quota|daily limit|hourly limit|monthly limit|credits exceeded|rate limit/i.test(message);
 }
 
-function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
+function quotaPeriodFromProviderCode(providerCode) {
+  return ({
+    18: 'daily',
+    19: 'hourly',
+    20: 'weekly'
+  })[Number(providerCode)] || null;
+}
+
+function createGeoNamesClient(
+  config,
+  fetchImpl = null,
+  sleep = setTimeout,
+  quotaManager = config.geonamesQuotaManager
+) {
   if (!config.geonamesUsername) throw new Error('GEONAMES_USERNAME is required');
+  if (!quotaManager || typeof quotaManager.admit !== 'function' ||
+      typeof quotaManager.release !== 'function' ||
+      typeof quotaManager.getStatus !== 'function' ||
+      typeof quotaManager.recordProviderCooldown !== 'function') {
+    throw new Error('A persistent GeoNames quota manager is required');
+  }
   const transport = fetchImpl || createDohBackedFetch(config);
   let nextRequestAt = 0;
 
@@ -46,7 +85,23 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
     let attempt = 0;
     while (true) {
       await waitForRateLimit();
-      if (onRequest) await onRequest();
+      const admission = await quotaManager.admit(config.geonamesUsername);
+      if (!admission.allowed) throw new GeoNamesQuotaWaitError(admission);
+      if (onRequest) {
+        try {
+          await onRequest();
+        } catch (error) {
+          try {
+            await quotaManager.release(admission.reservationId);
+          } catch (releaseError) {
+            throw new AggregateError(
+              [error, releaseError],
+              'GeoNames request accounting failed and its unused reservation could not be released'
+            );
+          }
+          throw error;
+        }
+      }
       let response;
       try {
         response = await transport(url, {
@@ -69,11 +124,16 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
           await backoff(attempt++);
           continue;
         }
-        throw new GeoNamesError('GeoNames returned a non-JSON response', {
+        const quota = response.status === 429;
+        const providerError = new GeoNamesError('GeoNames returned a non-JSON response', {
           httpStatus: response.status,
           cause: error,
-          permanent: response.status < 500 && response.status !== 429
+          quota,
+          quotaPeriod: quota ? 'hourly' : null,
+          permanent: response.status < 500 && !quota
         });
+        if (quota) await registerProviderQuota(providerError, response);
+        throw providerError;
       }
 
       if (!response.ok || payload.status) {
@@ -85,14 +145,31 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
           await backoff(attempt++);
           continue;
         }
-        throw new GeoNamesError(message, {
+        const providerError = new GeoNamesError(message, {
           providerCode,
           httpStatus: response.status,
           quota,
+          quotaPeriod: quotaPeriodFromProviderCode(providerCode),
           permanent: !quota && !transient
         });
+        if (quota) await registerProviderQuota(providerError, response);
+        throw providerError;
       }
       return payload;
+    }
+  }
+
+  async function registerProviderQuota(error, response) {
+    try {
+      error.retryAt = await quotaManager.recordProviderCooldown(config.geonamesUsername, {
+        reason: error.message,
+        period: error.quotaPeriod || 'hourly',
+        providerCode: error.providerCode,
+        retryAfter: response.headers.get('retry-after')
+      });
+    } catch (cooldownError) {
+      error.cooldownPersistenceError = cooldownError;
+      throw error;
     }
   }
 
@@ -184,10 +261,19 @@ function createGeoNamesClient(config, fetchImpl = null, sleep = setTimeout) {
       };
     },
 
+    getQuotaStatus() {
+      return quotaManager.getStatus(config.geonamesUsername);
+    },
+
     async close() {
       if (transport.close) await transport.close();
     }
   };
 }
 
-module.exports = { createGeoNamesClient, GeoNamesError, isQuotaFailure };
+module.exports = {
+  createGeoNamesClient,
+  GeoNamesError,
+  GeoNamesQuotaWaitError,
+  isQuotaFailure
+};

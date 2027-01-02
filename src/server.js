@@ -4,6 +4,7 @@ const { Pool } = require('pg');
 const pino = require('pino');
 const { loadConfig } = require('./config');
 const { createGeoNamesClient } = require('./geonames');
+const { GeoNamesQuotaManager } = require('./geonames-quota');
 const { Repository, runMigrations } = require('./repository');
 const { createDiscoveryService } = require('./service');
 const { createApp } = require('./app');
@@ -22,12 +23,15 @@ async function main() {
   try {
     await runMigrations(pool);
     await repository.markInterruptedJobs();
-    const geonames = createGeoNamesClient(config);
+    await repository.markInterruptedCityJobs();
+    const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+    const quotaManager = new GeoNamesQuotaManager(pool, config, logger);
+    const geonames = createGeoNamesClient(config, null, setTimeout, quotaManager);
     const service = createDiscoveryService({
       repository,
       geonames,
       config,
-      logger: pino({ level: process.env.LOG_LEVEL || 'info' })
+      logger
     });
     const resumedJobs = await service.resumePendingJobs();
     const app = createApp({ repository, service, config });

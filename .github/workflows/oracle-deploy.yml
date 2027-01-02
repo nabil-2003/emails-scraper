@@ -1,4 +1,4 @@
-name: CI and Oracle deployment
+name: CI and manual production deployment
 
 on:
   pull_request:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy to the existing Oracle VM after preflight
+        description: Deploy the tested main commit after preflight
         type: boolean
         default: false
 
@@ -17,6 +17,28 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: geographic_discovery
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d geographic_discovery"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:test@localhost:5432/geographic_discovery
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/geographic_discovery
+      OWNERSHIP_TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/geographic_discovery
+      GEONAMES_QUOTA_TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/geographic_discovery
+      GEONAMES_RECOVERY_TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/geographic_discovery
+      T13_DATABASE_URL: postgres://postgres:test@localhost:5432/t13_test
+      T13_ISOLATED_DATABASE: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -24,7 +46,17 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Apply application migrations
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE t13_test'
+          npm run migrate
+          npm run migrate:planner
+          npm run migrate:maps-worker
+          npm run migrate:deduplication
+          npm run migrate:email-extractor
+          npm run migrate:copilot-scheduler
+          npm run migrate:email-copilot
+      - run: npm test -- --expose-gc --test-concurrency=1
 
   preflight:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -45,24 +77,37 @@ jobs:
           umask 077
           printf '%s\n' "$ORACLE_SSH_KEY" > "$HOME/.ssh/oracle.key"
           printf '%s\n' "$ORACLE_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-      - name: Check existing deployment without changing it
+      - name: Check production target without changing it
         run: |
           ssh -i "$HOME/.ssh/oracle.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$ORACLE_USER@$ORACLE_HOST" 'bash -se' <<'REMOTE'
-          set -eu
-          test -d /home/opc/emails-scraper
+          set -Eeuo pipefail
           cd /home/opc/emails-scraper
           test -f .env && test "$(stat -c %a .env)" = 600
-          test -d /var/lib/docker
+          set -a
+          source .env
+          set +a
+          test -n "${POSTGRES_PASSWORD:-}" && test "$POSTGRES_PASSWORD" != geographic
+          test -n "${RABBITMQ_DEFAULT_PASS:-}" && test "$RABBITMQ_DEFAULT_PASS" != copilot
+          test -n "${GEONAMES_USERNAME:-}"
+          test "${EMAIL_COPILOT_ENABLED:-}" = true
+          test -n "${SCRAPER_API_KEY:-}"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test -n "$(git remote get-url origin)"
           docker compose config --quiet
           docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
           test "$(df -Pk . | awk 'NR == 2 { print $4 }')" -ge 5242880
-          echo 'Preflight passed: private remote .env, preserved data volumes, and disk space.'
+          if [ -f /home/opc/backups/emails-scraper/e2e.pid ] &&
+             kill -0 "$(cat /home/opc/backups/emails-scraper/e2e.pid)" 2>/dev/null; then
+            echo 'An E2E run is active; stop it separately before production deployment.' >&2
+            exit 1
+          fi
+          echo 'Preflight passed: clean checkout, private environment, preserved volumes and disk headroom.'
           REMOTE
 
   deploy:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy)
-    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy
+    needs: [test, preflight]
     runs-on: ubuntu-latest
     concurrency:
       group: oracle-production-deploy
@@ -83,192 +128,74 @@ jobs:
           umask 077
           printf '%s\n' "$ORACLE_SSH_KEY" > "$HOME/.ssh/oracle.key"
           printf '%s\n' "$ORACLE_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-      - name: Fresh deploy, migrate, verify health, and start detached E2E
+      - name: Back up data, migrate and start real services
         run: |
           ssh -i "$HOME/.ssh/oracle.key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$ORACLE_USER@$ORACLE_HOST" "DEPLOY_SHA=$GITHUB_SHA bash -se" <<'REMOTE'
           set -Eeuo pipefail
-          deployment_complete=false
-          trap 'if [ "$deployment_complete" != true ]; then echo "Deployment script incomplete; E2E was not started." >&2; exit 1; fi' EXIT
-
-          TARGET_DIR="/home/opc/emails-scraper"
-          REPO_URL="https://github.com/nabil-2003/emails-scraper.git"
-          BACKUP_ROOT="/home/opc/backups/emails-scraper"
-          E2E_PID_FILE="$BACKUP_ROOT/e2e.pid"
-          TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-
-          # Strict target-path validation before any destructive operation.
-          test "$TARGET_DIR" = "/home/opc/emails-scraper"
+          target=/home/opc/emails-scraper
+          backup_root=/home/opc/backups/emails-scraper
           test -n "$DEPLOY_SHA"
-          test -d "$TARGET_DIR"
-          test -f "$TARGET_DIR/.env"
+          cd "$target"
+          test -f .env && test "$(stat -c %a .env)" = 600
+          set -a
+          source .env
+          set +a
+          test -n "${POSTGRES_PASSWORD:-}" && test "$POSTGRES_PASSWORD" != geographic
+          test -n "${RABBITMQ_DEFAULT_PASS:-}" && test "$RABBITMQ_DEFAULT_PASS" != copilot
+          test -n "${GEONAMES_USERNAME:-}"
+          test "${EMAIL_COPILOT_ENABLED:-}" = true
+          test -n "${SCRAPER_API_KEY:-}"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test -z "$(pgrep -f "$target/scripts/validate-e2e.sh" || true)"
           docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
-
           umask 077
-          install -m 700 -d "$BACKUP_ROOT" "$BACKUP_ROOT/env" "$BACKUP_ROOT/e2e-logs"
+          install -m 700 -d "$backup_root"
+          timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          previous_sha="$(git rev-parse HEAD)"
+          printf '%s\n' "$previous_sha" > "$backup_root/pre-deploy-$timestamp.sha"
+          install -m 600 .env "$backup_root/env-$timestamp"
 
-          # 1. Gracefully stop any previous E2E session and its owned processes.
-          stop_pid() {
-            local pid="$1"
-            if [ -z "$pid" ] || ! [[ "$pid" =~ ^[0-9]+$ ]]; then return 0; fi
-            if kill -0 "$pid" 2>/dev/null; then
-              echo "Stopping previous E2E process group (PID $pid)..."
-              kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-              for _ in $(seq 1 15); do
-                kill -0 "$pid" 2>/dev/null || return 0
-                sleep 1
-              done
-              kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-            fi
-          }
-          if [ -f "$E2E_PID_FILE" ]; then
-            stop_pid "$(cat "$E2E_PID_FILE")"
-            rm -f "$E2E_PID_FILE"
-          fi
-          while IFS= read -r orphan_pid; do
-            stop_pid "$orphan_pid"
-          done < <(pgrep -f "$TARGET_DIR/scripts/validate-e2e.sh" || true)
+          # Back up before any new application migrations. No tables or queues are reset.
+          docker compose up -d --wait --wait-timeout 120 postgres rabbitmq </dev/null
+          database_backup="$backup_root/postgres-$timestamp.dump"
+          docker compose exec -T postgres pg_dump -U geographic -d geographic_discovery -Fc \
+            > "$database_backup"
+          test -s "$database_backup"
+          docker compose exec -T postgres pg_restore -l < "$database_backup" >/dev/null
 
-          # 2. Back up .env and previous E2E logs outside the project directory.
-          ENV_BACKUP="$BACKUP_ROOT/env/.env.$TIMESTAMP"
-          install -m 600 "$TARGET_DIR/.env" "$ENV_BACKUP"
-          for log_dir in /tmp/e2e-validation-*; do
-            if [ -d "$log_dir" ]; then
-              cp -a "$log_dir" "$BACKUP_ROOT/e2e-logs/" || true
-            fi
-          done
-          if [ -f "$BACKUP_ROOT/e2e-latest.log" ]; then
-            cp -a "$BACKUP_ROOT/e2e-latest.log" "$BACKUP_ROOT/e2e-logs/e2e-$TIMESTAMP.log" || true
-          fi
-
-          # 3. Stop existing project Docker Compose containers without deleting volumes.
-          (
-            cd "$TARGET_DIR"
-            docker compose down --remove-orphans </dev/null
-          )
-
-          # 4. Double-check volumes survived container shutdown.
-          docker volume inspect emails-scraper_geographic-postgres emails-scraper_rabbitmq-data >/dev/null
-
-          # 5. Delete only the validated target directory and clone fresh at exact DEPLOY_SHA.
-          test "$TARGET_DIR" = "/home/opc/emails-scraper"
-          rm -rf -- "$TARGET_DIR"
-          git clone "$REPO_URL" "$TARGET_DIR" </dev/null
-          cd "$TARGET_DIR"
+          git fetch origin "$DEPLOY_SHA" </dev/null
           git checkout --detach "$DEPLOY_SHA" </dev/null
           test "$(git rev-parse HEAD)" = "$DEPLOY_SHA"
-
-          # 6. Restore .env with restricted permissions.
-          install -m 600 "$ENV_BACKUP" "$TARGET_DIR/.env"
-          test "$(stat -c %a "$TARGET_DIR/.env")" = 600
-
-          # 7. Install Node.js dependencies cleanly.
           npm ci </dev/null
-
-          # 7b. Profile effective target hardware capacity and generate .env.resources (no secrets).
-          node "$TARGET_DIR/scripts/resource-profiler.js" --out "$TARGET_DIR/.env.resources" </dev/null
-          test -s "$TARGET_DIR/.env.resources"
+          node scripts/resource-profiler.js --out .env.resources </dev/null
+          test -s .env.resources
           set -a
-          # shellcheck disable=SC1090
-          source "$TARGET_DIR/.env.resources"
+          source .env.resources
           set +a
-
-          # 8. Start PostgreSQL and RabbitMQ first and verify health.
           docker compose config --quiet </dev/null
-          docker compose up -d --wait --wait-timeout 120 postgres rabbitmq </dev/null
-          docker compose exec -T postgres pg_isready -U geographic -d geographic_discovery </dev/null >/dev/null
-          docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping </dev/null >/dev/null
 
-          # 9. Apply all required PostgreSQL migrations (including coverage-engine and M09 002_delivery_failed_status.sql).
-          HOST_DATABASE_URL="$(awk -F= '/^DATABASE_URL=/{sub(/^[^=]+=/,""); print; exit}' "$TARGET_DIR/.env" | sed 's/@postgres:5432\//@127.0.0.1:5433\//')"
-          test -n "$HOST_DATABASE_URL"
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate </dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:planner </dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:maps-worker </dev/null
+          # Each migration runner records applied versions and leaves operational rows intact.
+          host_database_url="$(awk -F= '/^DATABASE_URL=/{sub(/^[^=]+=/,""); print; exit}' .env | sed 's/@postgres:5432\//@127.0.0.1:5433\//')"
+          test -n "$host_database_url"
+          DATABASE_URL="$host_database_url" npm run migrate </dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:planner </dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:maps-worker </dev/null
           docker compose exec -T postgres psql -U geographic -d geographic_discovery -v ON_ERROR_STOP=1 \
-            < "$TARGET_DIR/coverage-engine/db/migrations/001_coverage_engine.sql" >/dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:deduplication </dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:email-extractor </dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:copilot-scheduler </dev/null
-          DATABASE_URL="$HOST_DATABASE_URL" npm run migrate:email-copilot </dev/null
-          unset HOST_DATABASE_URL
+            < coverage-engine/db/migrations/001_coverage_engine.sql >/dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:deduplication </dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:email-extractor </dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:copilot-scheduler </dev/null
+          DATABASE_URL="$host_database_url" npm run migrate:email-copilot </dev/null
+          unset host_database_url
 
-          # 9b. Reset operational test data ONLY in the dedicated Oracle E2E test environment.
-          # Preserves volumes, GeoNames cache (outside these 7 schemas), schema_migrations, and .env.
-          DEPLOY_ENV="oracle-e2e-test"
-          E2E_RESET_ALLOWED="true"
-          test "$DEPLOY_ENV" = "oracle-e2e-test"
-          test "$E2E_RESET_ALLOWED" = "true"
-          test "$TARGET_DIR" = "/home/opc/emails-scraper"
-          echo "Resetting operational tables (excluding schema_migrations) and purging RabbitMQ queues for clean E2E..."
-          docker compose exec -T postgres psql -U geographic -d geographic_discovery -v ON_ERROR_STOP=1 <<'SQL'
-          DO $$
-          DECLARE
-            stmt text;
-            tbl record;
-            cnt bigint;
-          BEGIN
-            SELECT string_agg(format('%I.%I', schemaname, tablename), ', ')
-              INTO stmt
-              FROM pg_tables
-             WHERE schemaname IN (
-               'search_planner',
-               'maps_worker',
-               'coverage_engine',
-               'deduplication',
-               'email_extractor',
-               'copilot_scheduler',
-               'email_copilot'
-             )
-               AND tablename <> 'schema_migrations'
-               AND tablename NOT LIKE '%_migrations';
-
-            IF stmt IS NOT NULL THEN
-              EXECUTE 'TRUNCATE TABLE ' || stmt || ' RESTART IDENTITY CASCADE';
-            END IF;
-
-            FOR tbl IN
-              SELECT schemaname, tablename
-                FROM pg_tables
-               WHERE schemaname IN (
-                 'search_planner',
-                 'maps_worker',
-                 'coverage_engine',
-                 'deduplication',
-                 'email_extractor',
-                 'copilot_scheduler',
-                 'email_copilot'
-               )
-                 AND tablename <> 'schema_migrations'
-                 AND tablename NOT LIKE '%_migrations'
-               ORDER BY schemaname, tablename
-            LOOP
-              EXECUTE format('SELECT COUNT(*) FROM %I.%I', tbl.schemaname, tbl.tablename) INTO cnt;
-              IF cnt <> 0 THEN
-                RAISE EXCEPTION 'Operational table %.% is not empty after reset (count=%)', tbl.schemaname, tbl.tablename, cnt;
-              END IF;
-            END LOOP;
-          END $$;
-          SQL
-          while IFS= read -r qname; do
-            [ -n "$qname" ] || continue
-            docker compose exec -T rabbitmq rabbitmqctl -q purge_queue "$qname" </dev/null
-          done < <(docker compose exec -T rabbitmq rabbitmqctl -q list_queues name </dev/null)
-          remaining_msgs="$(docker compose exec -T rabbitmq rabbitmqctl -q list_queues messages </dev/null | awk '{s+=$1} END {print s+0}')"
-          test "$remaining_msgs" -eq 0 || { echo "RabbitMQ queues still contain $remaining_msgs messages after purge." >&2; exit 1; }
-          echo "Verified operational tables and RabbitMQ queues are empty."
-
-          # 10. Build and start application services with Docker M09 disabled so it cannot contact the real backend.
           app_services='geographic-discovery search-planner maps-worker coverage-engine deduplication email-extractor copilot-scheduler email-copilot'
           docker compose build $app_services </dev/null
-          EMAIL_COPILOT_ENABLED=false docker compose up -d --no-deps --no-build $app_services </dev/null
-
-          # 11. Verify service health on all required ports.
+          docker compose up -d --no-deps --no-build $app_services </dev/null
           for port in 3001 3003 3004 3005 3006 3007 3008 3009; do
             healthy=false
             for attempt in $(seq 1 24); do
-              if curl --fail --silent --show-error --max-time 5 \
-                "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+              if curl --fail --silent --max-time 5 "http://127.0.0.1:$port/health" >/dev/null; then
                 healthy=true
                 break
               fi
@@ -277,57 +204,5 @@ jobs:
             test "$healthy" = true || { echo "Health check failed on port $port" >&2; exit 1; }
           done
           bash scripts/validate-infrastructure.sh </dev/null
-
-          # 12. Stop Docker M08 and M09 so host-based E2E instances can bind ports 3008 and 3009 cleanly.
-          docker compose stop copilot-scheduler email-copilot </dev/null
-          for port in 3008 3009; do
-            for attempt in $(seq 1 12); do
-              if ! (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            if (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
-              echo "Port $port is still occupied after stopping Docker M08/M09." >&2
-              exit 1
-            fi
-          done
-
-          # 13. Launch scripts/validate-e2e.sh detached (using built-in mock EmailCopilot backend on 127.0.0.1:3019).
-          E2E_LOG="$BACKUP_ROOT/e2e-logs/e2e-$TIMESTAMP-$DEPLOY_SHA.log"
-          setsid nohup env E2E_RUN_ID="$TIMESTAMP-$DEPLOY_SHA" EMAIL_COPILOT_ENABLED=true \
-            EMAIL_COPILOT_BASE_URL=http://127.0.0.1:3019 \
-            bash "$TARGET_DIR/scripts/validate-e2e.sh" </dev/null >"$E2E_LOG" 2>&1 &
-          E2E_PID=$!
-          echo "$E2E_PID" > "$E2E_PID_FILE"
-          ln -sfn "$E2E_LOG" "$BACKUP_ROOT/e2e-latest.log"
-
-          # 14. Confirm actual E2E infrastructure readiness: process alive, mock backend listening, M08/M09 healthy.
-          e2e_ready=false
-          for attempt in $(seq 1 20); do
-            if ! kill -0 "$E2E_PID" 2>/dev/null; then
-              echo "E2E validation exited during startup; inspect $E2E_LOG" >&2
-              tail -n 30 "$E2E_LOG" >&2 || true
-              exit 1
-            fi
-            if (echo >/dev/tcp/127.0.0.1/3019) 2>/dev/null \
-              && curl --fail --silent --max-time 3 "http://127.0.0.1:3008/health" >/dev/null 2>&1 \
-              && curl --fail --silent --max-time 3 "http://127.0.0.1:3009/health" >/dev/null 2>&1; then
-              e2e_ready=true
-              break
-            fi
-            sleep 3
-          done
-          if [ "$e2e_ready" != true ]; then
-            echo "E2E readiness check timed out waiting for mock backend (3019) and host M08/M09 (3008/3009); inspect $E2E_LOG" >&2
-            tail -n 30 "$E2E_LOG" >&2 || true
-            exit 1
-          fi
-
-          deployment_complete=true
-          echo "Deployed commit: $DEPLOY_SHA"
-          echo "E2E PID: $E2E_PID"
-          echo "E2E log path: $E2E_LOG"
-          echo "E2E readiness: mock backend (3019), host M08 (3008), and host M09 (3009) verified."
-          echo "Preserved volumes: emails-scraper_geographic-postgres, emails-scraper_rabbitmq-data"
+          echo "Deployed commit $DEPLOY_SHA with preserved volumes and PostgreSQL backup $database_backup"
           REMOTE

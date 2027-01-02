@@ -417,6 +417,29 @@ class EmailCopilotRepository {
             Number.isInteger(eq.quotaRemaining) ? eq.quotaRemaining : null
           ]
         );
+        if (eq.quotaExhausted) {
+          // A successful quota response makes unsent work ineligible. Preserve
+          // its payload and identity for audit; never treat it as acknowledged.
+          await client.query(
+            `UPDATE ${SCHEMA}.delivery_batches
+             SET status = 'partial', next_attempt_at = NULL,
+                 error = jsonb_build_object('reason', 'quota_exhausted_before_delivery', 'category', 'quota'),
+                 updated_at = $2
+             WHERE external_id = $1 AND status IN ('pending', 'retry')
+               AND COALESCE(error->>'ambiguous', 'false') <> 'true'`,
+            [result.rows[0].external_id, now]
+          );
+          await client.query(
+            `UPDATE ${SCHEMA}.delivery_candidates c
+             SET status = 'held_partial', updated_at = $2
+             WHERE c.external_id = $1 AND c.status IN ('pending', 'batched')
+               AND (c.batch_id IS NULL OR EXISTS (
+                 SELECT 1 FROM ${SCHEMA}.delivery_batches b
+                 WHERE b.batch_id = c.batch_id AND b.status = 'partial'
+                   AND b.error->>'reason' = 'quota_exhausted_before_delivery'))`,
+            [result.rows[0].external_id, now]
+          );
+        }
       }
       if (patch.candidateStatus) {
         await client.query(
@@ -449,6 +472,161 @@ class EmailCopilotRepository {
       candidates: result.rows[0].candidates,
       batches: result.rows[0].batches
     };
+  }
+
+  async countAmbiguousQuotaBatches(externalId) {
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS count FROM ${SCHEMA}.delivery_batches
+       WHERE external_id = $1 AND status = 'retry' AND error->>'ambiguous' = 'true'`,
+      [externalId]
+    );
+    return result.rows[0].count;
+  }
+
+  // A parent is selected under a row lock and rechecked on every bounded batch.
+  // The M07 job and its evidence remain durable; only completed operational
+  // tasks and expired, unshared crawl entries are removed.
+  async cleanupCompletedParentBatch({ externalId: onlyExternalId = null, batchSize = 500, dryRun = false,
+    now = new Date() } = {}) {
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new TypeError('batchSize must be a positive integer');
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw new TypeError('now must be a valid Date');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const selected = await client.query(
+        `SELECT p.external_id, COALESCE(c.phase, 'cache') AS phase
+         FROM ${SCHEMA}.external_copilots p
+         LEFT JOIN ${SCHEMA}.completion_cleanup c ON c.external_id = p.external_id
+         WHERE p.completed_announced_at IS NOT NULL
+           AND ($1::text IS NULL OR p.external_id = $1)
+           AND COALESCE(c.phase, 'cache') <> 'done'
+           AND NOT EXISTS (
+             SELECT 1 FROM ${SCHEMA}.child_copilots ch
+             LEFT JOIN copilot_scheduler.copilots m ON m.copilot_id = ch.m08_copilot_id
+             WHERE ch.external_id = p.external_id
+               AND (ch.m08_copilot_id IS NULL OR m.status IS DISTINCT FROM 'completed'
+                 OR EXISTS (SELECT 1 FROM copilot_scheduler.scheduling_leases l
+                            WHERE l.copilot_id = ch.m08_copilot_id
+                              AND l.state IN ('active', 'releasing')))
+           )
+           AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.delivery_candidates d
+                           WHERE d.external_id = p.external_id AND d.status <> 'acknowledged'
+                             AND NOT (p.quota_exhausted_at IS NOT NULL AND d.status = 'held_partial'
+                               AND (d.batch_id IS NULL OR EXISTS (SELECT 1 FROM ${SCHEMA}.delivery_batches qb
+                                           WHERE qb.batch_id = d.batch_id AND qb.status = 'partial'
+                                             AND qb.error->>'reason' IN
+                                               ('quota_exhausted', 'quota_exhausted_before_delivery')))))
+           AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.delivery_batches b
+                           WHERE b.external_id = p.external_id AND b.status <> 'acknowledged'
+                             AND NOT (p.quota_exhausted_at IS NOT NULL AND b.status = 'partial'
+                               AND b.error->>'reason' IN
+                                 ('quota_exhausted', 'quota_exhausted_before_delivery')))
+           AND NOT EXISTS (
+             SELECT 1 FROM copilot_scheduler.retry_state r
+             JOIN ${SCHEMA}.child_copilots ch ON ch.m08_copilot_id = r.copilot_id
+             WHERE ch.external_id = p.external_id AND r.status IN ('pending', 'retrying')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM copilot_scheduler.external_jobs e
+             JOIN ${SCHEMA}.child_copilots ch ON ch.m08_copilot_id = e.copilot_id
+             WHERE ch.external_id = p.external_id
+               AND e.kind <> 'm07.extraction_job'
+               AND e.status IN ('requested', 'running', 'ambiguous')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM copilot_scheduler.external_jobs e
+             JOIN ${SCHEMA}.child_copilots ch ON ch.m08_copilot_id = e.copilot_id
+             LEFT JOIN email_extractor.jobs j ON j.job_id::text = e.external_id
+             WHERE ch.external_id = p.external_id AND e.kind = 'm07.extraction_job'
+               AND (j.status IS NULL OR j.status NOT IN ('completed', 'paused', 'failed')
+                 OR EXISTS (SELECT 1 FROM email_extractor.website_tasks w
+                            WHERE w.job_id = j.job_id AND w.status = 'running')
+                 OR EXISTS (SELECT 1 FROM email_extractor.page_tasks pt
+                            WHERE pt.job_id = j.job_id AND pt.status = 'running')
+                 OR EXISTS (SELECT 1 FROM copilot_scheduler.external_jobs other
+                            WHERE other.kind = e.kind AND other.external_id = e.external_id
+                              AND NOT EXISTS (SELECT 1 FROM ${SCHEMA}.child_copilots own
+                                              WHERE own.external_id = p.external_id
+                                                AND own.m08_copilot_id = other.copilot_id)))
+           )
+         ORDER BY p.completed_announced_at, p.external_id
+         LIMIT 1 FOR UPDATE OF p SKIP LOCKED`,
+        [onlyExternalId]
+      );
+      if (!selected.rowCount) {
+        await client.query('COMMIT');
+        return null;
+      }
+      const { external_id: externalId, phase } = selected.rows[0];
+      if (!dryRun) {
+        await client.query(
+          `INSERT INTO ${SCHEMA}.completion_cleanup (external_id, phase, updated_at)
+           VALUES ($1, 'cache', $2) ON CONFLICT (external_id) DO NOTHING`,
+          [externalId, now]
+        );
+      }
+      const jobs = `SELECT j.job_id FROM email_extractor.jobs j
+                    JOIN copilot_scheduler.external_jobs e
+                      ON e.kind = 'm07.extraction_job' AND e.external_id = j.job_id::text
+                    JOIN ${SCHEMA}.child_copilots ch ON ch.m08_copilot_id = e.copilot_id
+                    WHERE ch.external_id = $1`;
+      let table;
+      let id;
+      let predicate;
+      let nextPhase;
+      let countColumn;
+      if (phase === 'cache') {
+        table = 'email_extractor.crawl_cache'; id = 'cache_key'; countColumn = 'cache_rows'; nextPhase = 'pages';
+        predicate = `expires_at <= $3 AND EXISTS
+          (SELECT 1 FROM email_extractor.page_tasks pt WHERE pt.normalized_url = target.normalized_url
+             AND pt.job_id IN (${jobs}))
+          AND NOT EXISTS
+          (SELECT 1 FROM email_extractor.page_tasks other
+           JOIN email_extractor.jobs oj ON oj.job_id = other.job_id
+           WHERE other.normalized_url = target.normalized_url
+             AND other.job_id NOT IN (${jobs}) AND oj.status <> 'completed')`;
+      } else if (phase === 'pages') {
+        table = 'email_extractor.page_tasks'; id = 'page_task_id'; countColumn = 'page_rows'; nextPhase = 'websites';
+        predicate = `job_id IN (${jobs})`;
+      } else if (phase === 'websites') {
+        table = 'email_extractor.website_tasks'; id = 'task_id'; countColumn = 'website_rows'; nextPhase = 'checkpoints';
+        predicate = `job_id IN (${jobs}) AND NOT EXISTS
+          (SELECT 1 FROM email_extractor.page_tasks pt WHERE pt.website_task_id = target.task_id)`;
+      } else {
+        table = 'email_extractor.job_checkpoints'; id = 'checkpoint_key'; countColumn = 'checkpoint_rows'; nextPhase = 'done';
+        predicate = `job_id IN (${jobs})`;
+      }
+      const key = phase === 'checkpoints' ? 'job_id, checkpoint_key' : id;
+      const statement = dryRun
+        ? `SELECT COUNT(*)::int AS count FROM (SELECT 1 FROM ${table} target WHERE ${predicate} LIMIT $2) s`
+        : `WITH chosen AS (SELECT ${key} FROM ${table} target WHERE ${predicate}
+                         ORDER BY ${key} LIMIT $2 FOR UPDATE SKIP LOCKED)
+           DELETE FROM ${table} target USING chosen
+           WHERE ${phase === 'checkpoints'
+    ? 'target.job_id = chosen.job_id AND target.checkpoint_key = chosen.checkpoint_key'
+    : `target.${id} = chosen.${id}`}`;
+      const result = await client.query(statement,
+        phase === 'cache' ? [externalId, batchSize, now] : [externalId, batchSize]);
+      const removed = dryRun ? result.rows[0].count : result.rowCount;
+      if (!dryRun) {
+        await client.query(
+          `UPDATE ${SCHEMA}.completion_cleanup
+           SET ${countColumn} = ${countColumn} + $2,
+               phase = CASE WHEN $2 = 0 THEN $3 ELSE phase END,
+               updated_at = $4,
+               finished_at = CASE WHEN $2 = 0 AND $3 = 'done' THEN $4 ELSE finished_at END
+           WHERE external_id = $1`,
+          [externalId, removed, nextPhase, now]
+        );
+      }
+      await client.query('COMMIT');
+      return { externalId, phase, rows: removed, dryRun, nextPhase: removed ? phase : nextPhase };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async listBatches(externalId) {
